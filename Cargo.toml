@@ -9,3 +9,6 @@ members = [
     "examples",
 ]
 resolver = "2"
+
+[patch.crates-io]
+qpack = { git = "https://github.com/ferrum-org/qpack-rs", rev = "68ca5c6f0e1cb4c0632ec6cf504ff63999954792" }
