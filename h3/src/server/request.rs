@@ -9,6 +9,7 @@ use tracing::instrument;
 
 use crate::{
     connection::{self},
+    dynamic_qpack::{self, DecodeError},
     error::{
         connection_error_creators::{CloseStream, HandleFrameStreamErrorOnRequestStream},
         internal_error::InternalConnectionError,
@@ -40,6 +41,7 @@ where
     pub(super) send_grease_frame: bool,
     pub(super) max_field_section_size: u64,
     pub(super) shared: Arc<SharedState>,
+    pub(super) dynamic_qpack: Option<Arc<dynamic_qpack::Decoder>>,
 }
 
 impl<C, B> ConnectionState for RequestResolver<C, B>
@@ -125,20 +127,25 @@ where
             }
         };
 
-        let decoded = match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-            //# the message header it will accept on an individual HTTP message.
-            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
-            Ok(decoded) => Ok(decoded),
-            Err(_e) => {
-                return Err(
-                    self.handle_connection_error_on_stream(InternalConnectionError {
-                        code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
-                    }),
-                );
-            }
+        let fields = match self.dynamic_qpack.take() {
+            Some(decoder) => Fields::Dynamic(decoder, encoded),
+            None => match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+                //# the message header it will accept on an individual HTTP message.
+                Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                    Fields::Decoded(Err(cancel_size))
+                }
+                Ok(decoded) => Fields::Decoded(Ok(decoded)),
+                Err(_e) => {
+                    return Err(
+                        self.handle_connection_error_on_stream(InternalConnectionError {
+                            code: Code::QPACK_DECOMPRESSION_FAILED,
+                            message: "Failed to decode headers".to_string(),
+                        }),
+                    );
+                }
+            },
         };
 
         let request_stream = RequestStream {
@@ -154,11 +161,11 @@ where
             ),
         };
 
-        Ok(ResolvedRequest::new(
+        Ok(ResolvedRequest {
             request_stream,
-            decoded,
-            self.max_field_section_size,
-        ))
+            fields,
+            max_field_section_size: self.max_field_section_size,
+        })
     }
 }
 
@@ -168,9 +175,13 @@ where
     B: Buf,
 {
     request_stream: RequestStream<C::BidiStream, B>,
-    // Ok or `REQUEST_HEADER_FIELDS_TO_LARGE` which needs to be sent
-    decoded: Result<qpack::Decoded, u64>,
+    fields: Fields,
     max_field_section_size: u64,
+}
+
+enum Fields {
+    Decoded(Result<qpack::Decoded, u64>),
+    Dynamic(Arc<dynamic_qpack::Decoder>, bytes::Bytes),
 }
 
 impl<B, C> ResolvedRequest<C, B>
@@ -185,7 +196,7 @@ where
     ) -> Self {
         Self {
             request_stream,
-            decoded,
+            fields: Fields::Decoded(decoded),
             max_field_section_size,
         }
     }
@@ -195,7 +206,23 @@ where
     pub async fn resolve(
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        let fields = match self.decoded {
+        let decoded = match self.fields {
+            Fields::Decoded(decoded) => decoded,
+            Fields::Dynamic(decoder, block) => {
+                let stream_id = self.request_stream.id().into_inner();
+                match decoder
+                    .decode(stream_id, &block, self.max_field_section_size)
+                    .await
+                {
+                    Ok(decoded) => Ok(decoded),
+                    Err(DecodeError::HeaderTooLong(size)) => Err(size),
+                    Err(DecodeError::Connection(e)) => {
+                        return Err(self.request_stream.handle_connection_error_on_stream(e));
+                    }
+                }
+            }
+        };
+        let fields = match decoded {
             Ok(v) => v.fields,
             Err(cancel_size) => {
                 // Send and await the error response

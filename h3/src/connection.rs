@@ -15,6 +15,7 @@ use tracing::{instrument, warn};
 
 use crate::{
     config::Config,
+    dynamic_qpack,
     error::{
         connection_error_creators::{
             CloseRawQuicConnection, CloseStream, HandleFrameStreamErrorOnRequestStream,
@@ -63,9 +64,7 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
-    decoder_send: Option<C::SendStream>,
     decoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
-    encoder_send: Option<C::SendStream>,
     encoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
 }
 
@@ -81,6 +80,7 @@ where
     control_send: C::SendStream,
     control_recv: Option<FrameStream<C::RecvStream, B>>,
     qpack_streams: QpackStreams<C, B>,
+    pub(crate) dynamic_qpack: Option<dynamic_qpack::Driver<C::SendStream>>,
     /// Buffers incoming uni/recv streams which have yet to be claimed.
     ///
     /// This is opposed to discarding them by returning in `poll_accept_recv`, which may cause them to be missed by something else polling.
@@ -190,29 +190,11 @@ where
         //# the peer prior to sending the SETTINGS frame; settings MUST be sent
         //# as soon as the transport is ready to send data.
 
-        let mut decoder_send = Option::take(&mut self.qpack_streams.decoder_send);
-        let mut encoder_send = Option::take(&mut self.qpack_streams.encoder_send);
-
-        let (control, ..) = future::join3(
-            stream::write(
-                &mut self.control_send,
-                WriteBuf::from(UniStreamHeader::Control(settings)),
-            ),
-            async {
-                if let Some(stream) = &mut decoder_send {
-                    let _ = stream::write(stream, WriteBuf::from(UniStreamHeader::Decoder)).await;
-                }
-            },
-            async {
-                if let Some(stream) = &mut encoder_send {
-                    let _ = stream::write(stream, WriteBuf::from(UniStreamHeader::Encoder)).await;
-                }
-            },
+        let control = stream::write(
+            &mut self.control_send,
+            WriteBuf::from(UniStreamHeader::Control(settings)),
         )
         .await;
-
-        self.qpack_streams.decoder_send = decoder_send;
-        self.qpack_streams.encoder_send = encoder_send;
 
         match control {
             Ok(control) => Ok(control),
@@ -252,12 +234,7 @@ where
         //# unidirectional streams required by mandatory extensions (such as the
         //# QPACK encoder and decoder streams) first, and then create additional
 
-        // start streams
-        let (control_send, qpack_encoder, qpack_decoder) = (
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-        );
+        let control_send = future::poll_fn(|cx| conn.poll_open_send(cx)).await;
 
         let control_send = match control_send {
             Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
@@ -290,10 +267,41 @@ where
         };
 
         let qpack_streams = QpackStreams {
-            decoder_send: qpack_decoder.ok(),
             decoder_recv: None,
-            encoder_send: qpack_encoder.ok(),
             encoder_recv: None,
+        };
+
+        let dynamic_qpack = match config.settings.qpack_max_table_capacity {
+            0 => None,
+            capacity => {
+                let mut decoder_send = future::poll_fn(|cx| conn.poll_open_send(cx))
+                    .await
+                    .map_err(|e| match e {
+                        StreamErrorIncoming::ConnectionErrorIncoming { connection_error } => {
+                            conn.handle_quic_error_raw(connection_error)
+                        }
+                        _ => conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
+                            Code::H3_CLOSED_CRITICAL_STREAM,
+                            "QPACK decoder stream not opened".to_string(),
+                        )),
+                    })?;
+                stream::write(&mut decoder_send, WriteBuf::from(UniStreamHeader::Decoder))
+                    .await
+                    .map_err(|_| {
+                        conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
+                            Code::H3_CLOSED_CRITICAL_STREAM,
+                            "QPACK decoder stream not opened".to_string(),
+                        ))
+                    })?;
+                Some(
+                    dynamic_qpack::Driver::new(
+                        decoder_send,
+                        capacity as usize,
+                        config.settings.qpack_blocked_streams as usize,
+                    )
+                    .map_err(|e| conn.close_raw_connection_with_h3_error(e))?,
+                )
+            }
         };
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
@@ -307,6 +315,7 @@ where
             control_send: control_send,
             control_recv: None,
             qpack_streams,
+            dynamic_qpack,
             handled_connection_error: None,
             pending_recv_streams: Vec::with_capacity(3),
             got_peer_settings: false,
@@ -500,6 +509,16 @@ where
 
         // Remove all None values
         self.pending_recv_streams.retain(|s| s.is_some());
+
+        if let Some(driver) = &mut self.dynamic_qpack {
+            let encoder = match &mut self.qpack_streams.encoder_recv {
+                Some(AcceptedRecvStream::Encoder(stream)) => Some(stream),
+                _ => None,
+            };
+            if let Err(e) = driver.poll(cx, encoder) {
+                return Err(self.handle_connection_error(e));
+            }
+        }
 
         Ok(())
     }

@@ -28,6 +28,9 @@ pub struct Settings {
     /// In HTTP/3, the MAX_FIELD_SECTION_SIZE is set to 12.
     /// This means that the dynamic table used for HPACK compression can have a maximum size of 2^12 bytes, which is 4KB.
     pub(crate) max_field_section_size: u64,
+    pub(crate) advertise_max_field_section_size: bool,
+    pub(crate) qpack_max_table_capacity: u64,
+    pub(crate) qpack_blocked_streams: u64,
 
     /// https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-3.1
     /// Sets `SETTINGS_ENABLE_WEBTRANSPORT` if enabled
@@ -50,6 +53,15 @@ impl From<&frame::Settings> for Settings {
             max_field_section_size: settings
                 .get(frame::SettingId::MAX_HEADER_LIST_SIZE)
                 .unwrap_or(defaults.max_field_section_size),
+            advertise_max_field_section_size: settings
+                .get(frame::SettingId::MAX_HEADER_LIST_SIZE)
+                .is_some(),
+            qpack_max_table_capacity: settings
+                .get(frame::SettingId::QPACK_MAX_TABLE_CAPACITY)
+                .unwrap_or(defaults.qpack_max_table_capacity),
+            qpack_blocked_streams: settings
+                .get(frame::SettingId::QPACK_MAX_BLOCKED_STREAMS)
+                .unwrap_or(defaults.qpack_blocked_streams),
             enable_webtransport: settings
                 .get(frame::SettingId::ENABLE_WEBTRANSPORT)
                 .map(|value| value != 0)
@@ -81,6 +93,9 @@ impl TryFrom<Config> for frame::Settings {
             settings:
                 Settings {
                     max_field_section_size,
+                    advertise_max_field_section_size,
+                    qpack_max_table_capacity,
+                    qpack_blocked_streams,
                     enable_webtransport,
                     enable_extended_connect,
                     enable_datagram,
@@ -112,23 +127,35 @@ impl TryFrom<Config> for frame::Settings {
             }
         }
 
-        settings.insert(
-            frame::SettingId::MAX_HEADER_LIST_SIZE,
-            max_field_section_size,
-        )?;
-        settings.insert(
-            frame::SettingId::ENABLE_CONNECT_PROTOCOL,
-            enable_extended_connect as u64,
-        )?;
-        settings.insert(
-            frame::SettingId::ENABLE_WEBTRANSPORT,
-            enable_webtransport as u64,
-        )?;
-        settings.insert(frame::SettingId::H3_DATAGRAM, enable_datagram as u64)?;
-        settings.insert(
-            frame::SettingId::WEBTRANSPORT_MAX_SESSIONS,
-            max_webtransport_sessions,
-        )?;
+        if qpack_max_table_capacity > 0 {
+            settings.insert(
+                frame::SettingId::QPACK_MAX_TABLE_CAPACITY,
+                qpack_max_table_capacity,
+            )?;
+            settings.insert(
+                frame::SettingId::QPACK_MAX_BLOCKED_STREAMS,
+                qpack_blocked_streams,
+            )?;
+        }
+        if advertise_max_field_section_size {
+            settings.insert(
+                frame::SettingId::MAX_HEADER_LIST_SIZE,
+                max_field_section_size,
+            )?;
+        }
+        if enable_datagram {
+            settings.insert(frame::SettingId::H3_DATAGRAM, 1)?;
+        }
+        if enable_extended_connect {
+            settings.insert(frame::SettingId::ENABLE_CONNECT_PROTOCOL, 1)?;
+        }
+        if enable_webtransport {
+            settings.insert(frame::SettingId::ENABLE_WEBTRANSPORT, 1)?;
+            settings.insert(
+                frame::SettingId::WEBTRANSPORT_MAX_SESSIONS,
+                max_webtransport_sessions,
+            )?;
+        }
 
         Ok(settings)
     }
@@ -138,6 +165,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_field_section_size: VarInt::MAX.0,
+            advertise_max_field_section_size: true,
+            qpack_max_table_capacity: 0,
+            qpack_blocked_streams: 0,
             enable_webtransport: false,
             enable_extended_connect: false,
             enable_datagram: false,

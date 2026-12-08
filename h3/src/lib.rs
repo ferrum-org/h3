@@ -15,6 +15,8 @@ pub mod server;
 
 mod buf;
 
+mod dynamic_qpack;
+
 mod shared_state;
 
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]

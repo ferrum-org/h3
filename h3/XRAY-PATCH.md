@@ -1,0 +1,67 @@
+# h3 0.0.8 local patch
+
+Upstream: https://github.com/hyperium/h3, crates.io h3 0.0.8, MIT license
+retained. Branch `ferrum/h3-0.0.8` starts at upstream commit 22c1aa3, the
+one crates.io h3 0.0.8 was published from. ferrum applies it through its
+root `[patch.crates-io]`; XHTTP/3 (client and
+server, through h3-quinn) is its only user. Hysteria and MASQUE frame HTTP/3
+themselves (`crates/transport/quic/src/h3.rs`).
+Diff against upstream: `git diff 22c1aa3 -- . ':!h3/XRAY-PATCH.md'`.
+
+ferrum's CI does not run this crate's tests; run them here with
+`cargo test -p h3 --all-features`. The root `[patch.crates-io]` gives them
+the patched qpack (https://github.com/ferrum-org/qpack-rs), as ferrum does.
+
+## 1. No read-ahead of unread DATA
+
+`src/frame.rs` (`FrameStream::poll_next`, `FrameStream::poll_data`): upstream
+pulled one more chunk from the QUIC stream on every call, even with the next
+frame header or enough payload already buffered. Each DATA frame boundary
+left one extra chunk in the buffer, and every chunk pulled returned its
+flow-control credit to the peer, so a slow reader buffered without bound:
+an XHTTP/3 download to an app reading at 16 Mbit/s sat in the client's heap
+(16 MB within 1 s, Go +9 MiB). quic-go's http3 reads the stream only on
+`Read`. `poll_next` now decodes what is buffered before reading, and
+`poll_data` reads only while the buffer cannot fill the current frame, so
+unread data stays within the stream window. Test: `xray-xhttp`
+`h3::tests::unread_response_data_stays_within_the_window`.
+
+## 2. quic-go's control stream and SETTINGS
+
+`src/connection.rs` (`ConnectionInner::new`, `send_control_stream_headers`):
+upstream opened the QPACK encoder and decoder streams next to the control
+stream; h3's QPACK is static-table only and never writes to them. quic-go's
+http3 opens only the control stream, so the patch opens only that one.
+`src/config.rs` (`TryFrom<Config> for frame::Settings`): upstream sent every
+known setting, zero values included. The patch sends quic-go's
+`settingsFrame`: MAX_FIELD_SECTION_SIZE, then H3_DATAGRAM and
+ENABLE_CONNECT_PROTOCOL (and the WebTransport settings) only when enabled.
+XHTTP/3 also turns GREASE off (`send_grease(false)`: no GREASE setting,
+stream or frame) and sets quic-go's MAX_FIELD_SECTION_SIZE. Tests: `xray-xhttp`
+`h3::tests::the_client_opens_only_quic_go_control_stream` and the
+`xray-server` e2e `h3_setup_go_parity`.
+
+## 3. A server decoding against the client's dynamic table, as nginx
+
+`src/dynamic_qpack.rs`, `src/server/builder.rs`
+(`qpack_dynamic_table`, `max_field_section_size_unadvertised`),
+`src/config.rs`, `src/connection.rs`, `src/server/request.rs`: the XHTTP/3
+server greets as nginx: SETTINGS QPACK_MAX_TABLE_CAPACITY 4096 and
+QPACK_BLOCKED_STREAMS 128 alone (MAX_FIELD_SECTION_SIZE is enforced, not
+sent) and a QPACK decoder stream after the control stream. Advertising a
+table means decoding one: Chrome encodes its first request through it. The
+connection reads the client's encoder stream into the patched qpack's
+`Decoder` (the crate the Hysteria masquerade uses, patched there to the
+capacity it advertised) whenever `accept` is polled, and writes Insert Count
+Increments and Section Acknowledgments to its decoder stream. A request whose
+field section references inserts not yet received waits for them in
+`ResolvedRequest::resolve` (at most the blocked streams advertised; one
+more is QPACK_DECOMPRESSION_FAILED). The encoder stream ending is
+H3_CLOSED_CRITICAL_STREAM, a bad instruction QPACK_ENCODER_STREAM_ERROR,
+more than 16 KiB of instructions the client does not read
+H3_EXCESSIVE_LOAD. The client side and trailers stay static-table only.
+`WriteBuf::raw` carries the decoder stream's instructions (64 bytes per
+write). Tests: `xray-xhttp` `h3::tests::the_server_greets_as_nginx_and_decodes_a_dynamic_table_request`,
+`a_request_waits_for_the_insert_it_references`,
+`a_closed_encoder_stream_closes_the_connection`, and the `xray-server` e2e
+`h3_setup_go_parity::xhttp3_server_streams_are_nginxs_and_its_answer_gos`.

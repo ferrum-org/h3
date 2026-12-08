@@ -150,6 +150,11 @@ where
             send_grease_frame: self.inner.send_grease_frame,
             max_field_section_size: self.max_field_section_size,
             shared: self.inner.shared.clone(),
+            dynamic_qpack: self
+                .inner
+                .dynamic_qpack
+                .as_ref()
+                .map(|driver| driver.decoder()),
         }
     }
 

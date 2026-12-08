@@ -59,8 +59,15 @@ where
             "There is still data to read, please call poll_data() until it returns None."
         );
 
+        // XRAY-PATCH: decode what is buffered before reading more (no read-ahead).
+        let mut read = !self.stream.buf_mut().has_remaining();
         loop {
-            let end = self.try_recv(cx)?;
+            let end = if read {
+                self.try_recv(cx)?
+            } else {
+                Poll::Ready(false)
+            };
+            read = true;
 
             return match self.decoder.decode(self.stream.buf_mut())? {
                 Some(Frame::Data(PayloadLen(len))) => {
@@ -102,10 +109,15 @@ where
             return Poll::Ready(Ok(None));
         };
 
-        let end = match self.try_recv(cx) {
-            Poll::Ready(Ok(end)) => end,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => false,
+        // XRAY-PATCH: read more only while the buffer cannot fill this frame.
+        let end = if self.stream.buf_mut().remaining() >= self.remaining_data {
+            self.stream.is_eos()
+        } else {
+            match self.try_recv(cx) {
+                Poll::Ready(Ok(end)) => end,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => false,
+            }
         };
         let data = self.stream.buf_mut().take_chunk(self.remaining_data);
 

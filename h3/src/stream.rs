@@ -85,6 +85,24 @@ where
     }
 }
 
+impl<B> WriteBuf<B>
+where
+    B: Buf,
+{
+    pub(crate) const RAW_CAPACITY: usize = WRITE_BUF_ENCODE_SIZE;
+
+    pub(crate) fn raw(bytes: &[u8]) -> Self {
+        let mut buf = [0; WRITE_BUF_ENCODE_SIZE];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            buf,
+            len: bytes.len(),
+            pos: 0,
+            frame: None,
+        }
+    }
+}
+
 impl<B> From<StreamType> for WriteBuf<B>
 where
     B: Buf,

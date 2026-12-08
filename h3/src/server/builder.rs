@@ -76,6 +76,21 @@ impl Builder {
         self
     }
 
+    /// Enforces [`Self::max_field_section_size`] without sending it in SETTINGS.
+    pub fn max_field_section_size_unadvertised(&mut self) -> &mut Self {
+        self.config.settings.advertise_max_field_section_size = false;
+        self
+    }
+
+    /// Decodes field sections against a dynamic table of `capacity` bytes and
+    /// lets `blocked_streams` requests wait for its inserts: SETTINGS
+    /// QPACK_MAX_TABLE_CAPACITY and QPACK_BLOCKED_STREAMS and a decoder stream.
+    pub fn qpack_dynamic_table(&mut self, capacity: u64, blocked_streams: u64) -> &mut Self {
+        self.config.settings.qpack_max_table_capacity = capacity;
+        self.config.settings.qpack_blocked_streams = blocked_streams;
+        self
+    }
+
     /// Send grease values to the Client.
     /// See [setting](https://www.rfc-editor.org/rfc/rfc9114.html#settings-parameters), [frame](https://www.rfc-editor.org/rfc/rfc9114.html#frame-reserved) and [stream](https://www.rfc-editor.org/rfc/rfc9114.html#stream-grease) for more information.
     #[inline]
