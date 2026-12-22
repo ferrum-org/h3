@@ -49,9 +49,15 @@ impl Header {
         mut fields: Vec<HeaderField>,
     ) -> Result<((Method, Uri, Option<Protocol>, HeaderMap), bool), HeaderError> {
         let count = fields.len();
+        // Nothing after a malformed authority is read, but pseudo-headers.
+        let mut malformed = false;
         fields.retain(|field| {
-            &field.name[..] != b":authority"
-                || try_value::<_, _, Authority>(&field.name, &field.value).is_ok()
+            if &field.name[..] != b":authority" {
+                return !malformed || field.name.starts_with(b":");
+            }
+            let valid = try_value::<_, _, Authority>(&field.name, &field.value).is_ok();
+            malformed |= !valid;
+            valid
         });
         let mut header = Self::try_from(fields.split_off(0))?;
         let missing = header.pseudo.authority.is_none() && header.fields.get("host").is_none();
