@@ -5,6 +5,7 @@
 pub mod client;
 
 mod config;
+pub use config::ClientShape;
 //pub mod error;
 pub mod ext;
 pub mod quic;
@@ -20,7 +21,6 @@ mod dynamic_qpack;
 mod shared_state;
 
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
-pub use config::ClientShape;
 pub use shared_state::{ConnectionState, SharedState};
 
 pub mod error;
