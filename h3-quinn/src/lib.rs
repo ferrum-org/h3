@@ -325,6 +325,10 @@ where
     fn send_id(&self) -> StreamId {
         self.send.send_id()
     }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.send.stopped()
+    }
 }
 impl<B> quic::SendStreamUnframed<B> for BidiStream<B>
 where
@@ -516,6 +520,13 @@ where
     fn send_id(&self) -> StreamId {
         let num: u64 = self.stream.id().into();
         num.try_into().expect("invalid stream id")
+    }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let stopped = self.stream.stopped();
+        Box::pin(async move {
+            let _ = stopped.await;
+        })
     }
 }
 

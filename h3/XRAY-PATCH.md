@@ -81,3 +81,14 @@ authority is missing or does not parse reaches the server without one, marked
 `ext::Malformed`, where upstream reset the stream: nginx answers it with its
 400 page. Tests: `xray-transport-factory` `browser_h2` and `nginx_answers`,
 `xray-xhttp` `h3::tests`.
+
+## 5. A server learns that its client left
+
+`src/quic.rs` (`SendStream::stopped`), `src/server/stream.rs`
+(`RequestStream::stopped`), `h3-quinn/src/lib.rs`: a future that ends once the
+client stopped the response (STOP_SENDING) or has all of it. Upstream tells
+only at the next write, so a tunnel with nothing to send outlived its client
+until the policy's idle timeout; quic-go cancels the request's context at once.
+h3-quinn is taken from this repository for it, unchanged otherwise from
+crates.io's 0.0.10. Test: `xray-xhttp`
+`h3::tests::a_client_that_leaves_ends_its_quiet_tunnel`.

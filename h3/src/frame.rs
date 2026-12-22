@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Buf;
@@ -189,6 +191,10 @@ where
 
     fn send_id(&self) -> StreamId {
         self.stream.send_id()
+    }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.stream.stopped()
     }
 }
 
