@@ -97,6 +97,18 @@ impl Builder {
         self
     }
 
+    /// Opens the connection as `shape` says, in place of the settings above.
+    pub fn shape(&mut self, shape: crate::config::ClientShape) -> &mut Self {
+        let value = |id| {
+            let mut settings = shape.settings.iter();
+            settings.find(|(i, _)| *i == id).map_or(0, |(_, value)| *value)
+        };
+        self.config.settings.qpack_max_table_capacity = value(0x1);
+        self.config.settings.qpack_blocked_streams = value(0x7);
+        self.config.shape = Some(shape);
+        self
+    }
+
     /// Indicates that the client supports HTTP/3 datagrams
     ///
     /// See: <https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1>
@@ -133,6 +145,8 @@ impl Builder {
             max_field_section_size: self.config.settings.max_field_section_size,
             sender_count: Arc::new(AtomicUsize::new(1)),
             send_grease_frame: self.config.send_grease,
+            authority_first: self.config.shape.is_some_and(|s| s.authority_first),
+            dynamic_qpack: inner.dynamic_qpack.as_ref().map(|d| d.decoder()),
             _buf: PhantomData,
         };
 

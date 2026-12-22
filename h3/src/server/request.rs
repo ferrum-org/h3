@@ -1,4 +1,4 @@
-use std::{convert::TryFrom, sync::Arc};
+use std::sync::Arc;
 
 use bytes::Buf;
 use http::{Request, StatusCode};
@@ -243,15 +243,9 @@ where
         };
 
         // Parse the request headers
-        let result = match Header::try_from(fields) {
-            Ok(header) => match header.into_request_parts() {
-                Ok(parts) => Ok(parts),
-                Err(err) => Err(err),
-            },
-            Err(err) => Err(err),
-        };
-        let (method, uri, protocol, headers) = match result {
-            Ok(parts) => parts,
+        let ((method, uri, protocol, headers), malformed) = match Header::received_request(fields)
+        {
+            Ok(request) => request,
             Err(err) => {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
                 //# Malformed requests or responses that are
@@ -276,6 +270,9 @@ where
         // NOTE: insert `Protocol` and not `Option<Protocol>`
         if let Some(protocol) = protocol {
             req.extensions_mut().insert(protocol);
+        }
+        if malformed {
+            req.extensions_mut().insert(crate::ext::Malformed);
         }
         *req.version_mut() = http::Version::HTTP_3;
         #[cfg(feature = "tracing")]

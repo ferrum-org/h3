@@ -7,6 +7,7 @@ use tracing::instrument;
 
 use crate::{
     connection::{self},
+    dynamic_qpack::{DecodeError, Decoder},
     error::{
         connection_error_creators::{CloseStream, HandleFrameStreamErrorOnRequestStream},
         internal_error::InternalConnectionError,
@@ -19,6 +20,7 @@ use crate::{
 };
 use std::{
     convert::TryFrom,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -76,6 +78,7 @@ use std::{
 /// [`stop_sending()`]: #method.stop_sending
 pub struct RequestStream<S, B> {
     pub(super) inner: connection::RequestStream<S, B>,
+    pub(super) dynamic_qpack: Option<Arc<Decoder>>,
 }
 
 impl<S, B> ConnectionState for RequestStream<S, B> {
@@ -124,7 +127,23 @@ where
         //# H3_GENERAL_PROTOCOL_ERROR.
 
         let decoded = if let Frame::Headers(ref mut encoded) = frame {
-            match qpack::decode_stateless(encoded, self.inner.max_field_section_size) {
+            let result = match self.dynamic_qpack.take() {
+                None => qpack::decode_stateless(encoded, self.inner.max_field_section_size),
+                Some(decoder) => {
+                    let max = self.inner.max_field_section_size;
+                    let id = self.inner.stream.id().into_inner();
+                    match decoder.decode(id, encoded, max).await {
+                        Ok(decoded) => Ok(decoded),
+                        Err(DecodeError::HeaderTooLong(size)) => {
+                            Err(qpack::DecoderError::HeaderTooLong(size))
+                        }
+                        Err(DecodeError::Connection(e)) => {
+                            return Err(self.handle_connection_error_on_stream(e));
+                        }
+                    }
+                }
+            };
+            match result {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                 //# the message header it will accept on an individual HTTP message.
@@ -290,6 +309,14 @@ where
         RequestStream<S::RecvStream, B>,
     ) {
         let (send, recv) = self.inner.split();
-        (RequestStream { inner: send }, RequestStream { inner: recv })
+        let sending = RequestStream {
+            inner: send,
+            dynamic_qpack: None,
+        };
+        let receiving = RequestStream {
+            inner: recv,
+            dynamic_qpack: self.dynamic_qpack,
+        };
+        (sending, receiving)
     }
 }

@@ -17,6 +17,24 @@ pub struct Config {
 
     /// HTTP/3 Settings
     pub settings: Settings,
+
+    pub(crate) shape: Option<ClientShape>,
+}
+
+/// How a browser opens its side of a connection.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientShape {
+    /// The SETTINGS sent, in order; the unused ones 0.
+    /// QPACK_MAX_TABLE_CAPACITY and QPACK_BLOCKED_STREAMS among them size the
+    /// decoder of the responses.
+    pub settings: [(u64, u64); 8],
+    /// Bytes on the control stream after SETTINGS, at most 32.
+    pub after_settings: ([u8; 32], usize),
+    /// Opens a QPACK encoder stream before the decoder's.
+    pub encoder_stream: bool,
+    /// `:method :authority :scheme :path` instead of
+    /// `:method :scheme :authority :path`.
+    pub authority_first: bool,
 }
 
 /// HTTP/3 Settings
@@ -88,6 +106,7 @@ impl TryFrom<Config> for frame::Settings {
 
         let Config {
             send_grease,
+            shape,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -102,6 +121,15 @@ impl TryFrom<Config> for frame::Settings {
                     max_webtransport_sessions,
                 },
         } = value;
+
+        if let Some(shape) = shape {
+            for (id, value) in shape.settings {
+                if id != 0 {
+                    settings.insert(frame::SettingId(id), value)?;
+                }
+            }
+            return Ok(settings);
+        }
 
         if send_grease {
             //  Grease Settings (https://www.rfc-editor.org/rfc/rfc9114.html#name-defined-settings-parameters)
@@ -204,6 +232,7 @@ impl Default for Config {
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),
+            shape: None,
         }
     }
 }

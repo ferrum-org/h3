@@ -118,6 +118,8 @@ where
     pub(super) sender_count: Arc<AtomicUsize>,
     pub(super) _buf: PhantomData<fn(B)>,
     pub(super) send_grease_frame: bool,
+    pub(super) authority_first: bool,
+    pub(super) dynamic_qpack: Option<Arc<crate::dynamic_qpack::Decoder>>,
 }
 
 impl<T, B> ConnectionState for SendRequest<T, B>
@@ -160,12 +162,14 @@ where
             extensions,
             ..
         } = parts;
-        let headers = Header::request(method, uri, headers, extensions).map_err(|_e| {
+        let mut headers = Header::request(method, uri, headers, extensions).map_err(|_e| {
             self.handle_connection_error_on_stream(InternalConnectionError {
                 code: Code::H3_INTERNAL_ERROR,
                 message: "Failed to build request headers".to_string(),
             })
         })?;
+
+        headers.authority_first(self.authority_first);
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
         //= type=implication
@@ -221,6 +225,7 @@ where
                 self.conn_state.clone(),
                 self.send_grease_frame,
             ),
+            dynamic_qpack: self.dynamic_qpack.clone(),
         };
         // send the grease frame only once
         self.send_grease_frame = false;
@@ -244,6 +249,8 @@ where
             sender_count: self.sender_count.clone(),
             _buf: PhantomData,
             send_grease_frame: self.send_grease_frame,
+            authority_first: self.authority_first,
+            dynamic_qpack: self.dynamic_qpack.clone(),
         }
     }
 }

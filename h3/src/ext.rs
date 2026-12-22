@@ -2,6 +2,11 @@
 
 use std::str::FromStr;
 
+/// Marks a request whose authority is missing or malformed, handed over for
+/// the server to answer.
+#[derive(Copy, Debug, Clone)]
+pub struct Malformed;
+
 /// Describes the `:protocol` pseudo-header for extended connect
 ///
 /// See: <https://www.rfc-editor.org/rfc/rfc8441#section-4>

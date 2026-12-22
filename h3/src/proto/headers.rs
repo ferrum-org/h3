@@ -39,6 +39,31 @@ impl Header {
         }
     }
 
+    pub fn authority_first(&mut self, first: bool) {
+        self.pseudo.authority_first = first;
+    }
+
+    /// A received request, and whether its authority is missing or malformed
+    /// (then it has none), for the server to answer.
+    pub fn received_request(
+        mut fields: Vec<HeaderField>,
+    ) -> Result<((Method, Uri, Option<Protocol>, HeaderMap), bool), HeaderError> {
+        let count = fields.len();
+        fields.retain(|field| {
+            &field.name[..] != b":authority"
+                || try_value::<_, _, Authority>(&field.name, &field.value).is_ok()
+        });
+        let mut header = Self::try_from(fields.split_off(0))?;
+        let missing = header.pseudo.authority.is_none() && header.fields.get("host").is_none();
+        if header.pseudo.len + header.fields.len() == count && !missing {
+            return Ok((header.into_request_parts()?, false));
+        }
+        let method = header.pseudo.method.take();
+        let method = method.ok_or(HeaderError::MissingMethod)?;
+        let uri = header.pseudo.path.take().map(Uri::from).unwrap_or_default();
+        Ok(((method, uri, header.pseudo.protocol, header.fields), true))
+    }
+
     pub fn response(status: StatusCode, fields: HeaderMap) -> Self {
         Self {
             pseudo: Pseudo::response(status),
@@ -163,6 +188,12 @@ impl Iterator for HeaderIter {
         if let Some(ref mut pseudo) = self.pseudo {
             if let Some(method) = pseudo.method.take() {
                 return Some((":method", method.as_str()).into());
+            }
+
+            if pseudo.authority_first {
+                if let Some(authority) = pseudo.authority.take() {
+                    return Some((":authority", authority.as_str().as_bytes()).into());
+                }
             }
 
             if let Some(scheme) = pseudo.scheme.take() {
@@ -345,6 +376,8 @@ struct Pseudo {
 
     protocol: Option<Protocol>,
 
+    authority_first: bool,
+
     len: usize,
 }
 
@@ -403,6 +436,7 @@ impl Pseudo {
             path: Some(path),
             status: None,
             protocol,
+            authority_first: false,
             len,
         }
     }
@@ -419,6 +453,7 @@ impl Pseudo {
             authority: None,
             path: None,
             status: Some(status),
+            authority_first: false,
             len: 1,
             protocol: None,
         }

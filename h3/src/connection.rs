@@ -68,6 +68,35 @@ where
     encoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
 }
 
+fn closed_critical(stream: &str) -> InternalConnectionError {
+    InternalConnectionError::new(
+        Code::H3_CLOSED_CRITICAL_STREAM,
+        format!("{stream} stream not opened"),
+    )
+}
+
+async fn open_qpack_stream<C, B>(
+    conn: &mut C,
+    header: UniStreamHeader,
+) -> Result<C::SendStream, ConnectionError>
+where
+    C: quic::Connection<B>,
+    B: Buf,
+{
+    let mut send = future::poll_fn(|cx| conn.poll_open_send(cx))
+        .await
+        .map_err(|e| match e {
+            StreamErrorIncoming::ConnectionErrorIncoming { connection_error } => {
+                conn.handle_quic_error_raw(connection_error)
+            }
+            _ => conn.close_raw_connection_with_h3_error(closed_critical("QPACK")),
+        })?;
+    stream::write(&mut send, WriteBuf::from(header))
+        .await
+        .map_err(|_| conn.close_raw_connection_with_h3_error(closed_critical("QPACK")))?;
+    Ok(send)
+}
+
 #[allow(missing_docs)]
 pub struct ConnectionInner<C, B>
 where
@@ -78,6 +107,7 @@ where
     /// TODO: breaking encapsulation just to see if we can get this to work, will fix before merging
     pub conn: C,
     control_send: C::SendStream,
+    _encoder_send: Option<C::SendStream>,
     control_recv: Option<FrameStream<C::RecvStream, B>>,
     qpack_streams: QpackStreams<C, B>,
     pub(crate) dynamic_qpack: Option<dynamic_qpack::Driver<C::SendStream>>,
@@ -271,28 +301,14 @@ where
             encoder_recv: None,
         };
 
+        let mut encoder_send = None;
         let dynamic_qpack = match config.settings.qpack_max_table_capacity {
             0 => None,
             capacity => {
-                let mut decoder_send = future::poll_fn(|cx| conn.poll_open_send(cx))
-                    .await
-                    .map_err(|e| match e {
-                        StreamErrorIncoming::ConnectionErrorIncoming { connection_error } => {
-                            conn.handle_quic_error_raw(connection_error)
-                        }
-                        _ => conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
-                            Code::H3_CLOSED_CRITICAL_STREAM,
-                            "QPACK decoder stream not opened".to_string(),
-                        )),
-                    })?;
-                stream::write(&mut decoder_send, WriteBuf::from(UniStreamHeader::Decoder))
-                    .await
-                    .map_err(|_| {
-                        conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
-                            Code::H3_CLOSED_CRITICAL_STREAM,
-                            "QPACK decoder stream not opened".to_string(),
-                        ))
-                    })?;
+                if config.shape.is_some_and(|shape| shape.encoder_stream) {
+                    encoder_send = Some(open_qpack_stream(&mut conn, UniStreamHeader::Encoder).await?);
+                }
+                let decoder_send = open_qpack_stream(&mut conn, UniStreamHeader::Decoder).await?;
                 Some(
                     dynamic_qpack::Driver::new(
                         decoder_send,
@@ -313,6 +329,7 @@ where
             shared,
             conn,
             control_send: control_send,
+            _encoder_send: encoder_send,
             control_recv: None,
             qpack_streams,
             dynamic_qpack,
@@ -328,6 +345,11 @@ where
             grease_step: GreaseStatus::NotStarted(PhantomData),
         };
         conn_inner.send_control_stream_headers().await?;
+        if let Some((bytes, len @ 1..)) = config.shape.map(|shape| shape.after_settings) {
+            stream::write(&mut conn_inner.control_send, WriteBuf::raw(&bytes[..len]))
+                .await
+                .map_err(|_| conn_inner.handle_connection_error(closed_critical("control")))?;
+        }
 
         Ok(conn_inner)
     }

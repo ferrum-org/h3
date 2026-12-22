@@ -59,9 +59,25 @@ field section references inserts not yet received waits for them in
 more is QPACK_DECOMPRESSION_FAILED). The encoder stream ending is
 H3_CLOSED_CRITICAL_STREAM, a bad instruction QPACK_ENCODER_STREAM_ERROR,
 more than 16 KiB of instructions the client does not read
-H3_EXCESSIVE_LOAD. The client side and trailers stay static-table only.
+H3_EXCESSIVE_LOAD. A client given a shape (section 4) decodes responses the same way; trailers
+stay static-table only.
 `WriteBuf::raw` carries the decoder stream's instructions (64 bytes per
 write). Tests: `xray-xhttp` `h3::tests::the_server_greets_as_nginx_and_decodes_a_dynamic_table_request`,
 `a_request_waits_for_the_insert_it_references`,
 `a_closed_encoder_stream_closes_the_connection`, and the `xray-server` e2e
 `h3_setup_go_parity::xhttp3_server_streams_are_nginxs_and_its_answer_gos`.
+
+## 4. A client that opens as a browser, a server that answers a bad authority
+
+`src/config.rs` (`ClientShape`), `src/client/builder.rs` (`shape`),
+`src/client/connection.rs`, `src/client/stream.rs`, `src/connection.rs`,
+`src/proto/headers.rs`: SETTINGS exactly as given and in that order, the bytes
+after them on the control stream (Chromium's GREASE frame), a QPACK encoder
+stream before the decoder's (Firefox), and `:authority` before `:scheme`
+(Chromium). A browser advertises a dynamic table, so responses are decoded
+against it with section 3's decoder.
+`src/server/request.rs` (`ResolvedRequest::resolve`): a request whose
+authority is missing or does not parse reaches the server without one, marked
+`ext::Malformed`, where upstream reset the stream: nginx answers it with its
+400 page. Tests: `xray-transport-factory` `browser_h2` and `nginx_answers`,
+`xray-xhttp` `h3::tests`.
