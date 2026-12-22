@@ -91,3 +91,13 @@ stream, which sends STOP_SENDING with code 0 where nginx sends H3_NO_ERROR.
 The stream is now read in place. h3-quinn is taken from this repository for
 it, unchanged otherwise from crates.io's 0.0.10. Test:
 `xray-transport-factory` `nginx_answers`.
+
+## 6. A server learns that its client stopped the response
+
+`src/quic.rs` (`SendStream::stopped`), `src/server/stream.rs`
+(`RequestStream::stopped`), `h3-quinn/src/lib.rs`: a future that ends once the
+client stopped the response (STOP_SENDING) or has all of it. Upstream tells
+only at the next write. An XHTTP packet-up client marks the end of its upload
+by closing its GET alone, so with a quiet target the server did not see that
+end until the policy's idle timeout; quic-go cancels the request's context at
+once.

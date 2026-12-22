@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::task::Poll;
 
 use bytes::{Buf, Bytes};
@@ -131,6 +133,10 @@ where
         self.stream.send_id()
     }
 
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.stream.stopped()
+    }
+
     fn send_data<T: Into<h3::stream::WriteBuf<B>>>(
         &mut self,
         data: T,
@@ -241,6 +247,10 @@ where
 
     fn send_id(&self) -> quic::StreamId {
         self.stream.send_id()
+    }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.stream.stopped()
     }
 
     fn poll_ready(

@@ -4,6 +4,8 @@
 //! QUIC implementation.
 
 use std::fmt::{Debug, Display};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{self, Poll};
 
@@ -183,6 +185,9 @@ pub trait SendStream<B: Buf> {
 
     /// Get QUIC send stream id
     fn send_id(&self) -> StreamId;
+
+    /// XRAY PATCH: resolves once the peer stopped the stream or has all of it.
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 /// Allows sending unframed pure bytes to a stream. Similar to [`AsyncWrite`](https://docs.rs/tokio/latest/tokio/io/trait.AsyncWrite.html)

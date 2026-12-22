@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::{
     marker::PhantomData,
     pin::Pin,
@@ -547,6 +548,10 @@ where
 
     fn send_id(&self) -> quic::StreamId {
         self.stream.send_id()
+    }
+
+    fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.stream.stopped()
     }
 
     fn poll_ready(
