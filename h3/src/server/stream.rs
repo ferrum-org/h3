@@ -15,8 +15,6 @@ use super::connection::RequestEnd;
 use std::sync::Arc;
 
 use std::{
-    future::Future,
-    pin::Pin,
     option::Option,
     result::Result,
     task::{Context, Poll},
@@ -195,12 +193,6 @@ where
     /// Returns the underlying stream id
     pub fn send_id(&self) -> StreamId {
         self.inner.stream.send_id()
-    }
-
-    /// XRAY PATCH: resolves once the client stopped the response or has all
-    /// of it.
-    pub fn stopped(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        self.inner.stream.stopped()
     }
 }
 

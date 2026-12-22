@@ -82,13 +82,12 @@ authority is missing or does not parse reaches the server without one, marked
 400 page. Tests: `xray-transport-factory` `browser_h2` and `nginx_answers`,
 `xray-xhttp` `h3::tests`.
 
-## 5. A server learns that its client left
+## 5. A stream is stopped while a read waits
 
-`src/quic.rs` (`SendStream::stopped`), `src/server/stream.rs`
-(`RequestStream::stopped`), `h3-quinn/src/lib.rs`: a future that ends once the
-client stopped the response (STOP_SENDING) or has all of it. Upstream tells
-only at the next write, so a tunnel with nothing to send outlived its client
-until the policy's idle timeout; quic-go cancels the request's context at once.
-h3-quinn is taken from this repository for it, unchanged otherwise from
-crates.io's 0.0.10. Test: `xray-xhttp`
-`h3::tests::a_client_that_leaves_ends_its_quiet_tunnel`.
+`h3-quinn/src/lib.rs` (`RecvStream`): upstream moves the QUIC stream into a
+boxed future for each read, so `stop_sending` panics once a read has waited,
+and a server that answers a request before its body ends could only drop the
+stream, which sends STOP_SENDING with code 0 where nginx sends H3_NO_ERROR.
+The stream is now read in place. h3-quinn is taken from this repository for
+it, unchanged otherwise from crates.io's 0.0.10. Test:
+`xray-transport-factory` `nginx_answers`.
