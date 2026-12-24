@@ -9,6 +9,7 @@
 mod h3_quinn;
 
 mod connection;
+mod nginx;
 mod request;
 
 use std::{

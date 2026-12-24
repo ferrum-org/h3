@@ -289,6 +289,12 @@ pub(super) struct AcceptRecvStream<S, B> {
     expected: Option<usize>,
 }
 
+impl<S, B> AcceptRecvStream<S, B> {
+    pub(crate) fn kind(&self) -> Option<&StreamType> {
+        self.ty.as_ref()
+    }
+}
+
 impl<S, B> AcceptRecvStream<S, B>
 where
     S: RecvStream,
@@ -309,10 +315,12 @@ where
             StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new(self.stream)),
             StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
             StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
-            StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(
-                SessionId::from_varint(self.id.expect("Session ID not resolved yet")),
-                self.stream,
-            ),
+            StreamType::WEBTRANSPORT_UNI if self.id.is_some() => {
+                AcceptedRecvStream::WebTransportUni(
+                    SessionId::from_varint(self.id.expect("Session ID not resolved yet")),
+                    self.stream,
+                )
+            }
             _ => AcceptedRecvStream::Unknown(self.stream),
         }
     }
@@ -326,8 +334,12 @@ where
         let mut stream_stopped = None;
 
         loop {
-            if stream_stopped.is_some() {
-                return Poll::Ready(Err(PollTypeError::EndOfStream));
+            match stream_stopped {
+                Some(StreamEnd::EndOfStream) => {
+                    return Poll::Ready(Err(PollTypeError::EndOfStream))
+                }
+                Some(_) => return Poll::Ready(Err(PollTypeError::Reset)),
+                None => {}
             }
             //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
             //# A receiver MUST tolerate unidirectional streams being
@@ -374,7 +386,11 @@ where
         }
     }
 
-    pub fn poll_type(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), PollTypeError>> {
+    pub fn poll_type(
+        &mut self,
+        cx: &mut Context<'_>,
+        nginx: bool,
+    ) -> Poll<Result<(), PollTypeError>> {
         // If we haven't parsed the stream type yet
         if self.ty.is_none() {
             // TODO create a test for the StreamEnd Option
@@ -390,6 +406,7 @@ where
             self.ty,
             Some(StreamType::PUSH | StreamType::WEBTRANSPORT_UNI)
         ) && self.id.is_none()
+            && !nginx
         {
             let (var, _) = ready!(self.poll_next_varint(cx))?;
             self.id = Some(var);
@@ -407,6 +424,7 @@ enum StreamEnd {
 }
 
 pub(super) enum PollTypeError {
+    Reset,
     IncomingError(ConnectionErrorIncoming),
     InternalError(InternalConnectionError),
     // Stream stopped with eos or reset.
@@ -425,7 +443,7 @@ pin_project! {
     /// Implements `quic::RecvStream` which will first return buffered data, and then read from the
     /// stream
     pub struct BufRecvStream<S, B> {
-        buf: BufList<Bytes>,
+        pub(crate) buf: BufList<Bytes>,
         // Indicates that the end of the stream has been reached
         //
         // Data may still be available as buffered

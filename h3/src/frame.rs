@@ -6,6 +6,7 @@ use bytes::Buf;
 use tracing::trace;
 
 use crate::error::Code;
+use crate::nginx;
 use crate::proto::frame::SettingsError;
 use crate::proto::push::InvalidPushId;
 use crate::quic::{InvalidStreamId, StreamErrorIncoming};
@@ -24,6 +25,7 @@ pub struct FrameStream<S, B> {
     pub stream: BufRecvStream<S, B>,
     // Already read data from the stream
     decoder: FrameDecoder,
+    pub(crate) nginx: Option<nginx::Reader>,
     remaining_data: usize,
 }
 
@@ -32,8 +34,26 @@ impl<S, B> FrameStream<S, B> {
         Self {
             stream,
             decoder: FrameDecoder::default(),
+            nginx: None,
             remaining_data: 0,
         }
+    }
+
+    pub(crate) fn read_by(mut self, nginx: Option<nginx::Reader>) -> Self {
+        self.nginx = nginx;
+        self
+    }
+
+    fn decode(&mut self) -> Result<Option<Frame<PayloadLen>>, FrameStreamError> {
+        match &mut self.nginx {
+            Some(nginx) => nginx.decode(&mut self.stream.buf),
+            None => self.decoder.decode(&mut self.stream.buf),
+        }
+    }
+
+    fn in_a_frame(&self) -> bool {
+        let known = self.nginx.as_ref().is_some_and(nginx::Reader::in_a_frame);
+        self.stream.buf.has_remaining() || self.decoder.skipped != 0 || known
     }
 
     /// Unwraps the Framed streamer and returns the underlying stream **without** data loss for
@@ -69,7 +89,7 @@ where
             };
             read = true;
 
-            return match self.decoder.decode(self.stream.buf_mut())? {
+            return match self.decode()? {
                 Some(Frame::Data(PayloadLen(len))) => {
                     self.remaining_data = len;
                     Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))))
@@ -84,7 +104,7 @@ where
                     Poll::Ready(false) => continue,
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(true) => {
-                        if self.stream.buf_mut().has_remaining() {
+                        if self.in_a_frame() {
                             // Reached the end of receive stream, but there is still some data:
                             // The frame is incomplete.
                             Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
@@ -132,6 +152,9 @@ where
             }
             (Some(d), _) => {
                 self.remaining_data -= d.remaining();
+                if let Some(nginx) = &self.nginx {
+                    nginx.body(d.remaining());
+                }
                 Poll::Ready(Ok(Some(d)))
             }
         }
@@ -203,11 +226,13 @@ where
             FrameStream {
                 stream: send,
                 decoder: FrameDecoder::default(),
+                nginx: None,
                 remaining_data: 0,
             },
             FrameStream {
                 stream: recv,
                 decoder: self.decoder,
+                nginx: self.nginx,
                 remaining_data: self.remaining_data,
             },
         )
@@ -217,6 +242,8 @@ where
 #[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    /// What is yet to come of an unknown frame.
+    skipped: u64,
 }
 
 impl FrameDecoder {
@@ -227,6 +254,10 @@ impl FrameDecoder {
         // Decode in a loop since we ignore unknown frames, and there may be
         // other frames already in our BufList.
         loop {
+            let skipped = self.skipped.min(src.remaining() as u64);
+            src.advance(skipped as usize);
+            self.skipped -= skipped;
+
             if !src.has_remaining() {
                 return Ok(None);
             }
@@ -244,7 +275,7 @@ impl FrameDecoder {
             };
 
             match decoded {
-                Err(frame::FrameError::UnknownFrame(_ty)) => {
+                Err(frame::FrameError::UnknownFrame(_ty, missing)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                     //# Endpoints MUST
                     //# NOT consider these frames to have any meaning upon receipt.
@@ -253,6 +284,7 @@ impl FrameDecoder {
 
                     src.advance(pos);
                     self.expected = None;
+                    self.skipped = missing;
                     continue;
                 }
                 Err(frame::FrameError::Incomplete(min)) => {
@@ -283,6 +315,9 @@ impl FrameDecoder {
                         ty,
                     )));
                 }
+                Err(frame::FrameError::TooLong(len)) => {
+                    return Err(FrameStreamError::Proto(FrameProtocolError::TooLong(len)));
+                }
                 Err(frame::FrameError::InvalidFrameValue) => {
                     return Err(FrameStreamError::Proto(
                         FrameProtocolError::InvalidFrameValue,
@@ -310,6 +345,8 @@ pub enum FrameProtocolError {
     Malformed,
     ForbiddenFrame(u64), // Known (http2) frames that should generate an error
     InvalidFrameValue,
+    TooLong(u64),
+    Refused(nginx::Refusal),
     Settings(SettingsError),
     InvalidStreamId(InvalidStreamId),
     InvalidPushId(InvalidPushId),
@@ -557,6 +594,61 @@ mod tests {
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
             Ok(Some(b)) if &*b == b"body"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_frame_is_dropped_as_it_comes() {
+        use crate::proto::varint::BufMutExt as _;
+
+        let mut recv = FakeRecv::default();
+        let mut buf = BytesMut::new();
+        crate::proto::frame::FrameType::grease().encode(&mut buf);
+        buf.write_var(3000);
+        recv.chunk(buf.freeze());
+        for _ in 0..3 {
+            recv.chunk(Bytes::from(vec![0; 1000]));
+        }
+        let mut buf = BytesMut::new();
+        Frame::Data(Bytes::from("body")).encode_with_payload(&mut buf);
+        crate::proto::frame::FrameType::grease().encode(&mut buf);
+        buf.write_var(3000);
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Ok(Some(Frame::Data(PayloadLen(4))))
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if &*b == b"body"
+        );
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::UnexpectedEnd)
+        );
+    }
+
+    #[test]
+    fn a_frame_over_the_limit_is_refused() {
+        use crate::proto::varint::BufMutExt as _;
+
+        let mut decoder = FrameDecoder::default();
+        let mut buf = BytesMut::new();
+        crate::proto::frame::FrameType::grease().encode(&mut buf);
+        buf.write_var(1 << 40);
+        buf.put_slice(&[0; 1000]);
+        let mut src = BufList::from(buf.freeze());
+        assert_matches!(decoder.decode(&mut src), Ok(None));
+        assert!(!src.has_remaining());
+
+        let mut buf = BytesMut::new();
+        FrameType::HEADERS.encode(&mut buf);
+        buf.write_var((1 << 20) + 1);
+        assert_matches!(
+            FrameDecoder::default().decode(&mut BufList::from(buf.freeze())),
+            Err(FrameStreamError::Proto(FrameProtocolError::TooLong(_)))
         );
     }
 

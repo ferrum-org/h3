@@ -19,6 +19,7 @@ use crate::{
     connection::ConnectionInner,
     error::{internal_error::InternalConnectionError, Code, ConnectionError},
     frame::FrameStream,
+    nginx,
     proto::{
         frame::{Frame, PayloadLen},
         push::PushId,
@@ -144,8 +145,11 @@ where
         &self,
         stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
+        let nginx = self.inner.config.nginx;
+        let reader = nginx.map(|limits| nginx::Reader::request(self.inner.shared.clone(), limits));
         RequestResolver {
-            frame_stream: stream,
+            frame_stream: stream.read_by(reader),
+            nginx,
             request_end_send: self.request_end_send.clone(),
             send_grease_frame: self.inner.send_grease_frame,
             max_field_section_size: self.max_field_section_size,

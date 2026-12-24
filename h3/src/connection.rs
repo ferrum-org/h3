@@ -23,7 +23,8 @@ use crate::{
         internal_error::InternalConnectionError,
         Code, ConnectionError, StreamError,
     },
-    frame::{FrameStream, FrameStreamError},
+    frame::{FrameProtocolError, FrameStream, FrameStreamError},
+    nginx,
     proto::{
         frame::{self, Frame, PayloadLen},
         headers::Header,
@@ -132,6 +133,7 @@ where
     /// implementation to choose what stream or datagram to discard.
     accepted_streams: AcceptedStreams<C, B>,
     pending_recv_streams: Vec<Option<AcceptRecvStream<C::RecvStream, B>>>,
+    nginx_streams: nginx::Streams<C::RecvStream, B>,
     got_peer_settings: bool,
     pub(crate) handled_connection_error: Option<ConnectionError>,
     pub send_grease_frame: bool,
@@ -306,7 +308,8 @@ where
             0 => None,
             capacity => {
                 if config.shape.is_some_and(|shape| shape.encoder_stream) {
-                    encoder_send = Some(open_qpack_stream(&mut conn, UniStreamHeader::Encoder).await?);
+                    encoder_send =
+                        Some(open_qpack_stream(&mut conn, UniStreamHeader::Encoder).await?);
                 }
                 let decoder_send = open_qpack_stream(&mut conn, UniStreamHeader::Decoder).await?;
                 Some(
@@ -335,6 +338,7 @@ where
             dynamic_qpack,
             handled_connection_error: None,
             pending_recv_streams: Vec::with_capacity(3),
+            nginx_streams: Default::default(),
             got_peer_settings: false,
             send_grease_frame: config.send_grease,
             config,
@@ -444,14 +448,21 @@ where
         }
 
         for stream in self.pending_recv_streams.iter_mut().filter(|s| s.is_some()) {
-            let resolved = match stream.as_mut().expect("this cannot be None").poll_type(cx) {
+            let typed = stream.as_mut().expect("this cannot be None");
+            let resolved = match typed.poll_type(cx, self.config.nginx.is_some()) {
                 Poll::Ready(Err(stream::PollTypeError::IncomingError(e))) => {
                     return Err(self.handle_connection_error(e));
                 }
                 Poll::Ready(Err(stream::PollTypeError::InternalError(e))) => {
                     return Err(self.handle_connection_error(e));
                 }
-                Poll::Ready(Err(stream::PollTypeError::EndOfStream)) =>
+                Poll::Ready(Err(stream::PollTypeError::Reset)) if self.config.nginx.is_some() => {
+                    let reset = nginx::stream_error(Code::H3_INTERNAL_ERROR);
+                    return Err(self.handle_connection_error(reset));
+                }
+                Poll::Ready(Err(
+                    stream::PollTypeError::EndOfStream | stream::PollTypeError::Reset,
+                )) =>
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
                 //# A receiver MUST tolerate unidirectional streams being
                 //# closed or reset prior to the reception of the unidirectional stream
@@ -464,6 +475,28 @@ where
                 Poll::Ready(Ok(())) => stream.take().expect("this cannot be None"),
                 Poll::Pending => continue,
             };
+
+            if let Some(limits) = self.config.nginx {
+                if !self.nginx_streams.take(resolved.kind()) {
+                    let refused = nginx::stream_error(Code::H3_STREAM_CREATION_ERROR);
+                    return Err(self.handle_connection_error(refused));
+                }
+                match resolved.into_stream() {
+                    AcceptedRecvStream::Control(control) => {
+                        let reader = nginx::Reader::control(self.shared.clone(), limits);
+                        self.control_recv = Some(control.read_by(Some(reader)));
+                    }
+                    AcceptedRecvStream::Encoder(encoder) => {
+                        self.qpack_streams.encoder_recv =
+                            Some(AcceptedRecvStream::Encoder(encoder));
+                    }
+                    AcceptedRecvStream::Decoder(decoder) => {
+                        self.nginx_streams.decoder = Some(decoder);
+                    }
+                    _ => unreachable!("nginx takes no other stream"),
+                }
+                continue;
+            }
 
             match resolved.into_stream() {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
@@ -532,12 +565,17 @@ where
         // Remove all None values
         self.pending_recv_streams.retain(|s| s.is_some());
 
+        if let Err(refused) = self.nginx_streams.poll(cx, &self.shared.traffic) {
+            return Err(self.handle_connection_error(refused.closes()));
+        }
+
         if let Some(driver) = &mut self.dynamic_qpack {
             let encoder = match &mut self.qpack_streams.encoder_recv {
                 Some(AcceptedRecvStream::Encoder(stream)) => Some(stream),
                 _ => None,
             };
-            if let Err(e) = driver.poll(cx, encoder) {
+            let traffic = self.config.nginx.map(|_| &self.shared.traffic);
+            if let Err(e) = driver.poll(cx, encoder, traffic) {
                 return Err(self.handle_connection_error(e));
             }
         }
@@ -565,7 +603,12 @@ where
             }
         };
 
-        let res = match ready!(recv.poll_next(cx)) {
+        let next = ready!(recv.poll_next(cx));
+        let next = match self.config.nginx {
+            Some(_) => nginx::critical(next),
+            None => next,
+        };
+        let res = match next {
             Err(FrameStreamError::Quic(StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error,
             })) => return Poll::Ready(Err(self.handle_connection_error(connection_error))),
@@ -890,6 +933,23 @@ impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
 {
+    fn refused_body(&mut self, error: FrameStreamError) -> StreamError {
+        let code = match error {
+            FrameStreamError::Proto(FrameProtocolError::Refused(nginx::Refusal::Code(code))) => {
+                self.stream.stop_sending(Code::H3_NO_ERROR);
+                code
+            }
+            FrameStreamError::UnexpectedEnd if self.stream.nginx.is_some() => {
+                Code::H3_INTERNAL_ERROR
+            }
+            error => return self.handle_frame_stream_error_on_request_stream(error),
+        };
+        StreamError::StreamError {
+            code,
+            reason: "request body refused".to_string(),
+        }
+    }
+
     /// Receive some of the request body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
@@ -899,9 +959,7 @@ where
         if !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    return Poll::Ready(Err(self.refused_body(frame_stream_error)))
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => {
@@ -946,7 +1004,7 @@ where
 
         self.stream
             .poll_data(cx)
-            .map_err(|error| self.handle_frame_stream_error_on_request_stream(error))
+            .map_err(|error| self.refused_body(error))
     }
 
     /// Poll receive trailers.
@@ -1081,6 +1139,7 @@ where
     /// Send some data on the response body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_data(&mut self, buf: B) -> Result<(), StreamError> {
+        self.conn_state.traffic.payload(buf.remaining() as u64);
         let frame = Frame::Data(buf);
 
         stream::write(&mut self.stream, frame)

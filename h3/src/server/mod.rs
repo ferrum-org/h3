@@ -52,6 +52,7 @@ mod connection;
 mod request;
 mod stream;
 
+pub use crate::config::Nginx;
 pub use builder::builder;
 pub use builder::Builder;
 pub use connection::Connection;

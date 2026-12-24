@@ -17,6 +17,7 @@ mod encoder;
 
 mod prefix_int;
 mod prefix_string;
+pub(crate) use prefix_string::is_huffman;
 
 #[cfg(test)]
 mod tests;

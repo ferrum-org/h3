@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::Config,
+    config::Nginx,
     connection::ConnectionInner,
     error::ConnectionError,
     quic::{self},
@@ -88,6 +89,12 @@ impl Builder {
     pub fn qpack_dynamic_table(&mut self, capacity: u64, blocked_streams: u64) -> &mut Self {
         self.config.settings.qpack_max_table_capacity = capacity;
         self.config.settings.qpack_blocked_streams = blocked_streams;
+        self
+    }
+
+    /// Reads the client as nginx does, to the error codes: XRAY-PATCH §6.
+    pub fn as_nginx(&mut self, nginx: Nginx) -> &mut Self {
+        self.config.nginx = Some(nginx);
         self
     }
 

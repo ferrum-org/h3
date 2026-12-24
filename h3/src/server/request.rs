@@ -8,6 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::instrument;
 
 use crate::{
+    config::Nginx,
     connection::{self},
     dynamic_qpack::{self, DecodeError},
     error::{
@@ -15,13 +16,14 @@ use crate::{
         internal_error::InternalConnectionError,
         Code, StreamError,
     },
-    frame::{FrameStream, FrameStreamError},
+    frame::{FrameProtocolError, FrameStream, FrameStreamError},
+    nginx,
     proto::{
         frame::{Frame, PayloadLen},
         headers::Header,
     },
     qpack,
-    quic::{self, SendStream, StreamId},
+    quic::{self, SendStream, StreamErrorIncoming, StreamId},
     shared_state::{ConnectionState, SharedState},
 };
 
@@ -41,6 +43,7 @@ where
     pub(super) send_grease_frame: bool,
     pub(super) max_field_section_size: u64,
     pub(super) shared: Arc<SharedState>,
+    pub(super) nginx: Option<Nginx>,
     pub(super) dynamic_qpack: Option<Arc<dynamic_qpack::Decoder>>,
 }
 
@@ -72,6 +75,13 @@ where
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
         let frame = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx)).await;
+        if let Err(FrameStreamError::Proto(FrameProtocolError::Refused(nginx::Refusal::Flood))) =
+            frame
+        {
+            let flood = self.handle_frame_stream_error_on_request_stream(frame.unwrap_err());
+            self.outlive_connection().await;
+            return Err(flood);
+        }
         let req = self.accept_with_frame(frame)?;
         Ok(req.resolve().await?)
     }
@@ -88,6 +98,22 @@ where
     ) -> Result<ResolvedRequest<C, B>, StreamError> {
         let mut encoded = match frame {
             Ok(Some(Frame::Headers(h))) => h,
+
+            Err(FrameStreamError::Proto(FrameProtocolError::Refused(
+                nginx::Refusal::HeadersTooLarge,
+            ))) => return Ok(self.resolved(Fields::Decoded(Err(0)))),
+
+            Err(FrameStreamError::Proto(FrameProtocolError::Refused(nginx::Refusal::Code(
+                code,
+            )))) => return Err(self.refuse(code)),
+
+            Ok(None)
+            | Err(FrameStreamError::UnexpectedEnd)
+            | Err(FrameStreamError::Quic(StreamErrorIncoming::StreamTerminated { .. }))
+                if self.nginx.is_some() =>
+            {
+                return Err(self.refuse(Code::H3_INTERNAL_ERROR));
+            }
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# If a client-initiated
@@ -148,6 +174,27 @@ where
             },
         };
 
+        Ok(self.resolved(fields))
+    }
+
+    async fn outlive_connection(&mut self) {
+        loop {
+            let next = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx)).await;
+            if let Ok(None)
+            | Err(FrameStreamError::Quic(StreamErrorIncoming::ConnectionErrorIncoming {
+                ..
+            })) = next
+            {
+                return;
+            }
+        }
+    }
+
+    fn refuse(&mut self, code: Code) -> StreamError {
+        refuse(&mut self.frame_stream, self.dynamic_qpack.as_deref(), code)
+    }
+
+    fn resolved(self, fields: Fields) -> ResolvedRequest<C, B> {
         let request_stream = RequestStream {
             request_end: Arc::new(RequestEnd {
                 request_end: self.request_end_send.clone(),
@@ -161,11 +208,12 @@ where
             ),
         };
 
-        Ok(ResolvedRequest {
+        ResolvedRequest {
             request_stream,
             fields,
             max_field_section_size: self.max_field_section_size,
-        })
+            nginx: self.nginx,
+        }
     }
 }
 
@@ -177,6 +225,32 @@ where
     request_stream: RequestStream<C::BidiStream, B>,
     fields: Fields,
     max_field_section_size: u64,
+    nginx: Option<Nginx>,
+}
+
+fn refuse<S: SendStream<B> + quic::RecvStream, B: Buf>(
+    stream: &mut FrameStream<S, B>,
+    decoder: Option<&dynamic_qpack::Decoder>,
+    code: Code,
+) -> StreamError {
+    if !stream.is_eos() {
+        stream.stop_sending(Code::H3_NO_ERROR);
+        if let Some(decoder) = decoder {
+            let _ = decoder.cancel(stream.send_id().into_inner());
+        }
+    }
+    stream.reset(code.value());
+    StreamError::StreamError {
+        code,
+        reason: "stream refused".to_string(),
+    }
+}
+
+fn sent(decoded: &qpack::Decoded) -> u64 {
+    let fields = decoded.fields.iter();
+    fields
+        .map(|field| (field.name.len() + field.value.len()) as u64)
+        .sum()
 }
 
 enum Fields {
@@ -198,6 +272,7 @@ where
             request_stream,
             fields: Fields::Decoded(decoded),
             max_field_section_size,
+            nginx: None,
         }
     }
 
@@ -210,13 +285,21 @@ where
             Fields::Decoded(decoded) => decoded,
             Fields::Dynamic(decoder, block) => {
                 let stream_id = self.request_stream.id().into_inner();
-                match decoder
-                    .decode(stream_id, &block, self.max_field_section_size)
-                    .await
-                {
-                    Ok(decoded) => Ok(decoded),
+                let max_size = match self.nginx {
+                    Some(limits) => limits.max_headers.saturating_mul(4),
+                    None => self.max_field_section_size,
+                };
+                match decoder.decode(stream_id, &block, max_size).await {
+                    Ok(decoded) => match self.nginx {
+                        Some(limits) if sent(&decoded) > limits.max_headers => Err(sent(&decoded)),
+                        _ => Ok(decoded),
+                    },
                     Err(DecodeError::HeaderTooLong(size)) => Err(size),
-                    Err(DecodeError::Connection(e)) => {
+                    Err(DecodeError::Block(e)) if self.nginx.is_some() => {
+                        let stream = &mut self.request_stream.inner.stream;
+                        return Err(refuse(stream, Some(&decoder), e.code));
+                    }
+                    Err(DecodeError::Block(e) | DecodeError::Connection(e)) => {
                         return Err(self.request_stream.handle_connection_error_on_stream(e));
                     }
                 }
@@ -224,6 +307,13 @@ where
         };
         let fields = match decoded {
             Ok(v) => v.fields,
+            Err(_) if self.nginx.is_some() => {
+                let mut request = Request::new(());
+                *request.version_mut() = http::Version::HTTP_3;
+                request.extensions_mut().insert(crate::ext::Malformed);
+                request.extensions_mut().insert(crate::ext::HeadersTooLarge);
+                return Ok((request, self.request_stream));
+            }
             Err(cancel_size) => {
                 // Send and await the error response
                 self.request_stream
@@ -243,8 +333,7 @@ where
         };
 
         // Parse the request headers
-        let ((method, uri, protocol, headers), malformed) = match Header::received_request(fields)
-        {
+        let ((method, uri, protocol, headers), malformed) = match Header::received_request(fields) {
             Ok(request) => request,
             Err(err) => {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2

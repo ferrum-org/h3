@@ -7,6 +7,11 @@ use std::str::FromStr;
 #[derive(Copy, Debug, Clone)]
 pub struct Malformed;
 
+/// Marks a request whose fields are more than [`crate::server::Nginx`] takes,
+/// [`Malformed`] too and handed over without them.
+#[derive(Copy, Debug, Clone)]
+pub struct HeadersTooLarge;
+
 /// Describes the `:protocol` pseudo-header for extended connect
 ///
 /// See: <https://www.rfc-editor.org/rfc/rfc8441#section-4>

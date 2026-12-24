@@ -15,11 +15,15 @@ use super::{
     varint::{BufExt, BufMutExt, UnexpectedEnd, VarInt},
 };
 
+/// The longest frame kept whole: anything but DATA and unknown frames.
+const MAX_FRAME: u64 = 1 << 20;
+
 #[derive(Debug, PartialEq)]
 pub enum FrameError {
     Malformed,
-    UnsupportedFrame(u64), // Known frames that should generate an error
-    UnknownFrame(u64),     // Unknown frames that should be ignored
+    UnsupportedFrame(u64),  // Known frames that should generate an error
+    UnknownFrame(u64, u64), // Unknown frames that should be ignored, and the bytes yet to come
+    TooLong(u64),
     InvalidFrameValue,
     Incomplete(usize),
     Settings(SettingsError),
@@ -34,7 +38,8 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Malformed => write!(f, "frame is malformed"),
             FrameError::UnsupportedFrame(c) => write!(f, "frame 0x{:x} is not allowed h3", c),
-            FrameError::UnknownFrame(c) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::UnknownFrame(c, _) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::TooLong(len) => write!(f, "frame of {} bytes is too long", len),
             FrameError::InvalidFrameValue => write!(f, "frame value is invalid"),
             FrameError::Incomplete(x) => write!(f, "internal error: frame incomplete {}", x),
             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
@@ -101,6 +106,19 @@ impl Frame<PayloadLen> {
             return Ok(Frame::Data((len as usize).into()));
         }
 
+        if !ty.is_known() {
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+            //# Endpoints MUST
+            //# NOT consider these frames to have any meaning upon receipt.
+            let here = len.min(buf.remaining() as u64);
+            buf.advance(here as usize);
+            return Err(FrameError::UnknownFrame(ty.0, len - here));
+        }
+
+        if len > MAX_FRAME {
+            return Err(FrameError::TooLong(len));
+        }
+
         if buf.remaining() < len as usize {
             return Err(FrameError::Incomplete(2 + len as usize));
         }
@@ -125,14 +143,7 @@ impl Frame<PayloadLen> {
             | FrameType::H2_PING
             | FrameType::H2_WINDOW_UPDATE
             | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
-            FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
-            _ => {
-                buf.advance(len as usize);
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-                //# Endpoints MUST
-                //# NOT consider these frames to have any meaning upon receipt.
-                Err(FrameError::UnknownFrame(ty.0))
-            }
+            _ => unreachable!(),
         };
 
         if let Ok(_frame) = &frame {
@@ -291,6 +302,10 @@ macro_rules! frame_types {
     {$($name:ident = $val:expr,)*} => {
         impl FrameType {
             $(pub const $name: FrameType = FrameType($val);)*
+
+            fn is_known(self) -> bool {
+                matches!(self, $(FrameType::$name)|*)
+            }
         }
     }
 }
@@ -320,7 +335,7 @@ impl FrameType {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct FrameType(u64);
+pub struct FrameType(pub(crate) u64);
 
 impl FrameType {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd> {
@@ -397,7 +412,7 @@ impl SettingId {
         SettingId(fastrand::u64(0..0x210842108421083) * 0x1f + 0x21)
     }
 
-    fn is_supported(self) -> bool {
+    pub(crate) fn is_supported(self) -> bool {
         matches!(
             self,
             SettingId::MAX_HEADER_LIST_SIZE
@@ -622,7 +637,10 @@ mod tests {
     #[test]
     fn unknown_frame_type() {
         let mut buf = Cursor::new(&[22, 4, 0, 255, 128, 0, 3, 1, 2]);
-        assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22)));
+        assert_matches!(
+            Frame::decode(&mut buf),
+            Err(FrameError::UnknownFrame(22, 0))
+        );
         assert_matches!(Frame::decode(&mut buf), Ok(Frame::CancelPush(PushId(2))));
     }
 
@@ -757,6 +775,6 @@ mod tests {
         raw.extend(&[6, 0, 255, 128, 0, 250, 218]);
         let mut buf = Cursor::new(&raw);
         let decoded = Frame::decode(&mut buf);
-        assert_matches!(decoded, Err(FrameError::UnknownFrame(95)));
+        assert_matches!(decoded, Err(FrameError::UnknownFrame(95, 0)));
     }
 }

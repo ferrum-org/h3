@@ -13,6 +13,7 @@ use tokio::sync::watch;
 
 use crate::{
     error::{internal_error::InternalConnectionError, Code},
+    nginx,
     qpack::{Decoded, HeaderField},
     quic::{self, SendStream},
     stream::{BufRecvStream, WriteBuf},
@@ -35,6 +36,7 @@ pub(crate) struct Decoder {
 }
 
 pub(crate) enum DecodeError {
+    Block(InternalConnectionError),
     HeaderTooLong(u64),
     Connection(InternalConnectionError),
 }
@@ -58,7 +60,7 @@ impl Drop for Blocked<'_> {
 }
 
 fn decompression_failed(message: String) -> DecodeError {
-    DecodeError::Connection(InternalConnectionError::new(
+    DecodeError::Block(InternalConnectionError::new(
         Code::QPACK_DECOMPRESSION_FAILED,
         message,
     ))
@@ -77,6 +79,12 @@ impl Decoder {
         drop(queued);
         self.flush.wake();
         Ok(())
+    }
+
+    pub(crate) fn cancel(&self, stream_id: u64) -> Result<(), InternalConnectionError> {
+        let mut cancel = Vec::new();
+        dynamic_qpack::stream_canceled(stream_id, &mut cancel);
+        self.queue(&cancel)
     }
 
     pub(crate) async fn decode(
@@ -144,9 +152,8 @@ impl<S> Driver<S> {
         max_capacity: usize,
         max_blocked: usize,
     ) -> Result<Self, InternalConnectionError> {
-        let table = dynamic_qpack::Decoder::new(max_capacity, max_blocked).map_err(|e| {
-            InternalConnectionError::new(Code::H3_INTERNAL_ERROR, e.to_string())
-        })?;
+        let table = dynamic_qpack::Decoder::new(max_capacity, max_blocked)
+            .map_err(|e| InternalConnectionError::new(Code::H3_INTERNAL_ERROR, e.to_string()))?;
         let (inserted, receiver) = watch::channel(0);
         Ok(Self {
             decoder: Arc::new(Decoder {
@@ -167,6 +174,36 @@ impl<S> Driver<S> {
 
     pub(crate) fn decoder(&self) -> Arc<Decoder> {
         self.decoder.clone()
+    }
+
+    fn on_encoder_bytes_as_nginx(&mut self) -> Result<(), InternalConnectionError> {
+        const NOT_AN_INSERT: u8 = 0x20;
+        let bytes = std::mem::take(&mut self.encoder_bytes);
+        let mut rest = &bytes[..];
+        let mut inserts = 0;
+        let refused = loop {
+            let mut next = rest;
+            match nginx::encoder_instruction(&mut next) {
+                Ok(()) => inserts += usize::from(rest[0] & 0xe0 != NOT_AN_INSERT),
+                Err(nginx::Fault::Short) => break None,
+                Err(nginx::Fault::Broken) => break Some(Code::H3_GENERAL_PROTOCOL_ERROR),
+                Err(nginx::Fault::Code(code)) => break Some(code),
+            }
+            rest = next;
+        };
+        let expected = *self.inserted.borrow() + inserts;
+        let whole = bytes.len() - rest.len();
+        self.encoder_bytes = bytes[..whole].to_vec();
+        self.on_encoder_bytes()
+            .map_err(|e| nginx::stream_error(e.code))?;
+        if let Some(code) = refused {
+            return Err(nginx::stream_error(code));
+        }
+        if *self.inserted.borrow() != expected {
+            return Err(nginx::stream_error(Code::QPACK_ENCODER_STREAM_ERROR));
+        }
+        self.encoder_bytes = rest.to_vec();
+        Ok(())
     }
 
     fn on_encoder_bytes(&mut self) -> Result<(), InternalConnectionError> {
@@ -200,6 +237,7 @@ impl<S> Driver<S> {
         &mut self,
         cx: &mut Context<'_>,
         encoder: Option<&mut BufRecvStream<R, B>>,
+        nginx: Option<&nginx::Traffic>,
     ) -> Result<(), InternalConnectionError>
     where
         R: quic::RecvStream,
@@ -210,17 +248,30 @@ impl<S> Driver<S> {
             loop {
                 let mut read = false;
                 while let Some(chunk) = encoder.take_chunk(usize::MAX) {
+                    if let Some(traffic) = nginx {
+                        let flood = traffic.overhead(chunk.len() as u64);
+                        flood.map_err(nginx::Refusal::closes)?;
+                    }
                     self.encoder_bytes.extend_from_slice(&chunk);
                     read = true;
                 }
                 if read {
-                    self.on_encoder_bytes()?;
+                    match nginx {
+                        Some(_) => self.on_encoder_bytes_as_nginx()?,
+                        None => self.on_encoder_bytes()?,
+                    }
                 }
                 if encoder.is_eos() {
-                    return Err(closed_critical("QPACK encoder stream closed"));
+                    return Err(match nginx {
+                        Some(_) => nginx::stream_error(Code::H3_CLOSED_CRITICAL_STREAM),
+                        None => closed_critical("QPACK encoder stream closed"),
+                    });
                 }
                 match encoder.poll_read(cx) {
                     Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(_)) if nginx.is_some() => {
+                        return Err(nginx::stream_error(Code::H3_INTERNAL_ERROR))
+                    }
                     Poll::Ready(Err(_)) => {
                         return Err(closed_critical("QPACK encoder stream failed"))
                     }
@@ -240,9 +291,7 @@ impl<S> Driver<S> {
         loop {
             match self.send.poll_ready(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(_)) => {
-                    return Err(closed_critical("QPACK decoder stream failed"))
-                }
+                Poll::Ready(Err(_)) => return Err(closed_critical("QPACK decoder stream failed")),
                 Poll::Pending => return Ok(()),
             }
             if self.sent == self.unsent.len() {
@@ -253,7 +302,10 @@ impl<S> Driver<S> {
                     return Ok(());
                 }
             }
-            let end = self.unsent.len().min(self.sent + WriteBuf::<B>::RAW_CAPACITY);
+            let end = self
+                .unsent
+                .len()
+                .min(self.sent + WriteBuf::<B>::RAW_CAPACITY);
             self.send
                 .send_data(WriteBuf::<B>::raw(&self.unsent[self.sent..end]))
                 .map_err(|_| closed_critical("QPACK decoder stream failed"))?;

@@ -137,7 +137,7 @@ where
                         Err(DecodeError::HeaderTooLong(size)) => {
                             Err(qpack::DecoderError::HeaderTooLong(size))
                         }
-                        Err(DecodeError::Connection(e)) => {
+                        Err(DecodeError::Block(e) | DecodeError::Connection(e)) => {
                             return Err(self.handle_connection_error_on_stream(e));
                         }
                     }

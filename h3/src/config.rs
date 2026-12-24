@@ -19,6 +19,17 @@ pub struct Config {
     pub settings: Settings,
 
     pub(crate) shape: Option<ClientShape>,
+
+    pub(crate) nginx: Option<Nginx>,
+}
+
+/// nginx's limits for a server reading as nginx: XRAY-PATCH §6.
+#[derive(Debug, Clone, Copy)]
+pub struct Nginx {
+    /// A header's name or value as it is sent.
+    pub max_field: u64,
+    /// A request's names and values together.
+    pub max_headers: u64,
 }
 
 /// How a browser opens its side of a connection.
@@ -107,6 +118,7 @@ impl TryFrom<Config> for frame::Settings {
         let Config {
             send_grease,
             shape,
+            nginx: _,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -233,6 +245,7 @@ impl Default for Config {
             send_settings: true,
             settings: Default::default(),
             shape: None,
+            nginx: None,
         }
     }
 }

@@ -91,3 +91,30 @@ stream, which sends STOP_SENDING with code 0 where nginx sends H3_NO_ERROR.
 The stream is now read in place. h3-quinn is taken from this repository for
 it, unchanged otherwise from crates.io's 0.0.10. Test:
 `xray-transport-factory` `nginx_answers`.
+
+## 6. A server that reads as nginx
+
+`src/nginx.rs`, `server::Builder::as_nginx`: the server's side reads requests
+and the client's unidirectional streams by nginx 1.30's rules
+(`ngx_http_v3_parse.c`, `_uni.c`, `_request.c`) and refuses with its codes:
+
+- a frame is judged by its type, before its length and payload;
+- a fault in a request resets that stream alone, with a QPACK Stream
+  Cancellation and STOP_SENDING H3_NO_ERROR while the client still sends; a
+  fault on a unidirectional stream closes the connection, reason
+  `stream error`;
+- unknown frames, and GOAWAY and MAX_PUSH_ID on the control stream, are
+  skipped as they come, SETTINGS are read one by one;
+- a name or value over `max_field` is H3_EXCESSIVE_LOAD; names and values over
+  `max_headers` together come to the caller as a request marked
+  `ext::HeadersTooLarge`, to answer with 400;
+- traffic more than 8 times the payload and 1 MiB closes the connection with
+  H3_NO_ERROR, `HTTP/3 flood detected`.
+
+A client, and a server without `as_nginx`, skip unknown frames as they come
+too (`src/proto/frame.rs`) and refuse another frame over 1 MiB (quic-go's
+limit for a server's HEADERS) with H3_EXCESSIVE_LOAD.
+
+Tests: `tests/nginx.rs`, its codes taken from nginx 1.30.9 with
+`return 404`; `an_unknown_frame_is_dropped_as_it_comes`,
+`a_frame_over_the_limit_is_refused`.

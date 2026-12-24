@@ -17,6 +17,7 @@ pub mod server;
 mod buf;
 
 mod dynamic_qpack;
+mod nginx;
 
 mod shared_state;
 

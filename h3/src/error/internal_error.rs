@@ -52,6 +52,11 @@ impl InternalConnectionError {
                     code: Code::H3_FRAME_UNEXPECTED,
                     message: format!("received a forbidden frame with number {}", number),
             },
+            FrameProtocolError::Refused(refusal) => refusal.closes(),
+            FrameProtocolError::TooLong(len) => InternalConnectionError {
+                code: Code::H3_EXCESSIVE_LOAD,
+                message: format!("a frame of {} bytes is too long", len),
+            },
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
             //# A frame payload that contains additional bytes
             //# after the identified fields or a frame payload that terminates before

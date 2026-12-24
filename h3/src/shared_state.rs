@@ -20,6 +20,7 @@ pub struct SharedState {
     closing: AtomicBool,
     /// Waker for the connection
     waker: AtomicWaker,
+    pub(crate) traffic: crate::nginx::Traffic,
 }
 
 impl Default for SharedState {
@@ -29,6 +30,7 @@ impl Default for SharedState {
             connection_error: OnceLock::new(),
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
+            traffic: Default::default(),
         }
     }
 }
