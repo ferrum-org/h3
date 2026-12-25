@@ -32,11 +32,6 @@ const STATIC_TABLE: u64 = 99;
 const LARGEST_INSERT: u64 = 8 << 10;
 const FLOOD: u64 = 1 << 20;
 const LARGE: u64 = 1 << 20;
-const MOST_FIELDS: usize = 24 << 10;
-const HEADERS_UNCOUNTED: usize = 64 << 10;
-const HEADERS_OF_A_CONNECTION: usize = 256 << 20;
-const COPIES: usize = 2;
-const A_FIELD: usize = 160;
 
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -100,6 +95,12 @@ impl Traffic {
         }
     }
 }
+
+const MOST_FIELDS: usize = 24 << 10;
+const HEADERS_UNCOUNTED: usize = 64 << 10;
+const HEADERS_OF_A_CONNECTION: usize = 256 << 20;
+const COPIES: usize = 2;
+const A_FIELD: usize = 160;
 
 /// What a request's headers take of its connection's memory for them, for as
 /// long as the request lives.

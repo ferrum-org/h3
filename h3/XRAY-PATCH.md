@@ -134,4 +134,5 @@ limit for a server's HEADERS) with H3_EXCESSIVE_LOAD.
 
 Tests: `tests/nginx.rs`, its codes taken from nginx 1.30.9 with
 `return 404`; `an_unknown_frame_is_dropped_as_it_comes`,
-`a_frame_over_the_limit_is_refused`.
+`a_frame_over_the_limit_is_refused`,
+`more_fields_than_a_map_holds_are_an_error`.
