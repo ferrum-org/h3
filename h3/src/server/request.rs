@@ -194,7 +194,9 @@ where
         refuse(&mut self.frame_stream, self.dynamic_qpack.as_deref(), code)
     }
 
-    fn resolved(self, fields: Fields) -> ResolvedRequest<C, B> {
+    fn resolved(mut self, fields: Fields) -> ResolvedRequest<C, B> {
+        let reader = self.frame_stream.nginx.as_mut();
+        let held = reader.and_then(nginx::Reader::take_held);
         let request_stream = RequestStream {
             request_end: Arc::new(RequestEnd {
                 request_end: self.request_end_send.clone(),
@@ -213,6 +215,7 @@ where
             fields,
             max_field_section_size: self.max_field_section_size,
             nginx: self.nginx,
+            held,
         }
     }
 }
@@ -226,6 +229,7 @@ where
     fields: Fields,
     max_field_section_size: u64,
     nginx: Option<Nginx>,
+    held: Option<nginx::Held>,
 }
 
 fn refuse<S: SendStream<B> + quic::RecvStream, B: Buf>(
@@ -281,6 +285,7 @@ where
             fields: Fields::Decoded(decoded),
             max_field_section_size,
             nginx: None,
+            held: None,
         }
     }
 
@@ -370,6 +375,9 @@ where
         }
         if too_large {
             req.extensions_mut().insert(crate::ext::HeadersTooLarge);
+        }
+        if let Some(held) = self.held {
+            req.extensions_mut().insert(Arc::new(held));
         }
         *req.version_mut() = http::Version::HTTP_3;
         #[cfg(feature = "tracing")]

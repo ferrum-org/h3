@@ -216,36 +216,10 @@ impl Decoder {
 // Decode field lines received on Request or Push stream.
 // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
 pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, DecoderError> {
-    let (required_ref, _base) = HeaderPrefix::decode(buf)?.get(0, 0)?;
-
-    if required_ref > 0 {
-        return Err(DecoderError::MissingRefs(required_ref));
-    }
-
     let mut mem_size = 0;
     let mut fields = Vec::new();
-    while buf.has_remaining() {
-        let field = match HeaderBlockField::decode(buf.chunk()[0]) {
-            HeaderBlockField::IndexedWithPostBase => return Err(DecoderError::MissingRefs(0)),
-            HeaderBlockField::LiteralWithPostBaseNameRef => {
-                return Err(DecoderError::MissingRefs(0))
-            }
-            HeaderBlockField::Indexed => match Indexed::decode(buf)? {
-                Indexed::Static(index) => StaticTable::get(index)?.clone(),
-                Indexed::Dynamic(_) => return Err(DecoderError::MissingRefs(0)),
-            },
-            HeaderBlockField::LiteralWithNameRef => match LiteralWithNameRef::decode(buf)? {
-                LiteralWithNameRef::Dynamic { .. } => return Err(DecoderError::MissingRefs(0)),
-                LiteralWithNameRef::Static { index, value } => {
-                    StaticTable::get(index)?.with_value(value)
-                }
-            },
-            HeaderBlockField::Literal => {
-                let literal = Literal::decode(buf)?;
-                HeaderField::new(literal.name, literal.value)
-            }
-            _ => return Err(DecoderError::UnknownPrefix(buf.chunk()[0])),
-        };
+    for field in stateless_fields(buf)? {
+        let field = field?;
         mem_size += field.mem_size() as u64;
         // Cancel decoding if the header is considered too big
         if mem_size > max_size {
@@ -258,6 +232,43 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
         fields,
         mem_size,
         dyn_ref: false,
+    })
+}
+
+/// The fields one by one, none of them kept.
+pub fn stateless_fields<T: Buf>(
+    buf: &mut T,
+) -> Result<impl Iterator<Item = Result<HeaderField, DecoderError>> + '_, DecoderError> {
+    let (required_ref, _base) = HeaderPrefix::decode(buf)?.get(0, 0)?;
+
+    if required_ref > 0 {
+        return Err(DecoderError::MissingRefs(required_ref));
+    }
+
+    Ok(std::iter::from_fn(move || {
+        buf.has_remaining().then(|| stateless_field(buf))
+    }))
+}
+
+fn stateless_field<T: Buf>(buf: &mut T) -> Result<HeaderField, DecoderError> {
+    Ok(match HeaderBlockField::decode(buf.chunk()[0]) {
+        HeaderBlockField::IndexedWithPostBase => return Err(DecoderError::MissingRefs(0)),
+        HeaderBlockField::LiteralWithPostBaseNameRef => return Err(DecoderError::MissingRefs(0)),
+        HeaderBlockField::Indexed => match Indexed::decode(buf)? {
+            Indexed::Static(index) => StaticTable::get(index)?.clone(),
+            Indexed::Dynamic(_) => return Err(DecoderError::MissingRefs(0)),
+        },
+        HeaderBlockField::LiteralWithNameRef => match LiteralWithNameRef::decode(buf)? {
+            LiteralWithNameRef::Dynamic { .. } => return Err(DecoderError::MissingRefs(0)),
+            LiteralWithNameRef::Static { index, value } => {
+                StaticTable::get(index)?.with_value(value)
+            }
+        },
+        HeaderBlockField::Literal => {
+            let literal = Literal::decode(buf)?;
+            HeaderField::new(literal.name, literal.value)
+        }
+        _ => return Err(DecoderError::UnknownPrefix(buf.chunk()[0])),
     })
 }
 

@@ -241,7 +241,8 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        let too_many = |_| HeaderError::TooMany;
+        let mut fields = HeaderMap::try_with_capacity(headers.len()).map_err(too_many)?;
         let mut pseudo = Pseudo::default();
 
         for field in headers.into_iter() {
@@ -268,7 +269,7 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
-                    fields.append(n, v);
+                    fields.try_append(n, v).map_err(too_many)?;
                 }
                 Field::Protocol(p) => {
                     pseudo.protocol = Some(p);
@@ -479,6 +480,8 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
+    /// More fields than a `HeaderMap` holds.
+    TooMany,
 }
 
 impl HeaderError {
@@ -513,6 +516,7 @@ impl fmt::Display for HeaderError {
             HeaderError::MissingMethod => write!(f, "missing method in request headers"),
             HeaderError::MissingStatus => write!(f, "missing status in response headers"),
             HeaderError::MissingAuthority => write!(f, "missing authority"),
+            HeaderError::TooMany => write!(f, "too many fields"),
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
             }
@@ -524,6 +528,12 @@ impl fmt::Display for HeaderError {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn more_fields_than_a_map_holds_are_an_error() {
+        let fields = vec![(b"a", b"").into(); 30_000];
+        assert_matches!(Header::try_from(fields), Err(HeaderError::TooMany));
+    }
 
     #[test]
     fn request_has_no_authority_nor_host() {

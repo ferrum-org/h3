@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use http::{Response, StatusCode};
@@ -8,7 +8,7 @@ use crate::{
     nginx::Block,
     proto::{stream::StreamType, varint::BufMutExt},
     qpack,
-    server::{self, Nginx},
+    server::{self, Large, Nginx},
 };
 
 const REFUSED: u64 = 0x105;
@@ -108,6 +108,7 @@ async fn serve(mut server: h3_quinn::Endpoint) {
             max_field: 8 << 10,
             max_headers: 32 << 10,
         })
+        .large_requests(Large(Arc::new(|path| path == "/large")))
         .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
         .await
         .unwrap();
@@ -117,7 +118,9 @@ async fn serve(mut server: h3_quinn::Endpoint) {
             let large = request
                 .extensions()
                 .get::<crate::ext::HeadersTooLarge>()
-                .is_some();
+                .is_some()
+                && request.uri().path() != "/large";
+            drop(request);
             let status = match large {
                 true => StatusCode::BAD_REQUEST,
                 false => StatusCode::NOT_FOUND,
@@ -346,6 +349,70 @@ async fn a_blocked_stream_too_many_closes_the_connection() {
         assert_eq!(settle(&conn).await, end, "{blocked}");
         server.abort();
     }
+}
+
+fn large(indexed: usize, values: usize) -> Vec<u8> {
+    const AGE_0: u8 = 0xc2;
+    let mut block = b"\0\0\xd1\xd7\x50\x09localhost\x51\x06/large".to_vec();
+    block.resize(block.len() + indexed, AGE_0);
+    for _ in 0..values {
+        block.extend_from_slice(b"\x21a\x7f\xc9\x3e");
+        block.resize(block.len() + 8136, b'v');
+    }
+    whole(0x1, &block)
+}
+
+#[tokio::test]
+async fn a_large_request_has_as_many_fields_as_a_map_holds() {
+    for (name, request, end) in [
+        ("1 MiB", large(0, 120), Status(404)),
+        ("many fields", large(24_000, 40), Status(404)),
+        ("too many fields", large(25_000, 40), Status(400)),
+    ] {
+        assert_eq!(asked(request, true).await, end, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_headers_of_a_connection_are_bounded_together() {
+    const FIT: usize = 69;
+    let mut pair = Pair::default();
+    let server = tokio::spawn(serve(pair.server_inner()));
+    let conn = pair.client_inner().await;
+    let request = large(24_000, 0);
+    let (last, unfinished) = request.split_last().unwrap();
+    let mut answers = tokio::task::JoinSet::new();
+    let mut unanswered = std::collections::HashMap::new();
+    let open = || async {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let _ = send.write_all(unfinished).await;
+        let id = send.id();
+        let answer = async move { (id, recv.read_to_end(1 << 16).await.unwrap()) };
+        (id, send, answer)
+    };
+    for _ in 0..=FIT {
+        let (id, send, answer) = open().await;
+        unanswered.insert(id, send);
+        answers.spawn(answer);
+    }
+    let (refused, answer) = answers.join_next().await.unwrap().unwrap();
+    assert!(!answer.is_empty());
+    unanswered.remove(&refused);
+    assert_eq!(settle(&conn).await, Open);
+    assert!(answers.try_join_next().is_none(), "a neighbour is refused");
+
+    let finished = *unanswered.keys().next().unwrap();
+    let mut send = unanswered.remove(&finished).unwrap();
+    send.write_all(&[*last]).await.unwrap();
+    send.finish().unwrap();
+    let (answered, _) = answers.join_next().await.unwrap().unwrap();
+    assert_eq!(answered, finished);
+
+    let (_, _send, answer) = open().await;
+    answers.spawn(answer);
+    assert_eq!(settle(&conn).await, Open);
+    assert!(answers.try_join_next().is_none(), "its place is not free");
+    server.abort();
 }
 
 #[test]

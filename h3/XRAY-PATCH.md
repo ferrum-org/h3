@@ -117,6 +117,14 @@ and the client's unidirectional streams by nginx 1.30's rules
   is `ext::Malformed` too, without fields;
 - past these limits a request whose path `server::Builder::large_requests`
   takes may have 1 MiB; a path in the client's dynamic table is not looked up;
+- a request may have 24576 fields, what an `http::HeaderMap` holds: upstream
+  panics on more, and `Header::try_from` now gives `HeaderError::TooMany`, for
+  a client and for trailers too;
+- the headers of a connection's requests take 256 MiB of memory together,
+  counted as they are parsed: twice their text and 160 bytes a field, for a
+  request over 64 KiB by that count, until its `http::Request` is dropped; a
+  request past that, or with too many fields, is answered as one over
+  `max_headers`, and the others go on;
 - traffic more than 8 times the payload and 1 MiB closes the connection with
   H3_NO_ERROR, `HTTP/3 flood detected`.
 
@@ -126,4 +134,5 @@ limit for a server's HEADERS) with H3_EXCESSIVE_LOAD.
 
 Tests: `tests/nginx.rs`, its codes taken from nginx 1.30.9 with
 `return 404`; `an_unknown_frame_is_dropped_as_it_comes`,
-`a_frame_over_the_limit_is_refused`.
+`a_frame_over_the_limit_is_refused`,
+`more_fields_than_a_map_holds_are_an_error`.

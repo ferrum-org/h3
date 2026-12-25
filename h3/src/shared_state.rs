@@ -2,7 +2,10 @@
 
 use std::{
     borrow::Cow,
-    sync::{atomic::AtomicBool, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        OnceLock,
+    },
 };
 
 use futures_util::task::AtomicWaker;
@@ -21,6 +24,8 @@ pub struct SharedState {
     /// Waker for the connection
     waker: AtomicWaker,
     pub(crate) traffic: crate::nginx::Traffic,
+    /// The memory the requests' headers take
+    pub(crate) headers: AtomicUsize,
     pub(crate) large: Option<crate::nginx::Large>,
 }
 
@@ -32,6 +37,7 @@ impl Default for SharedState {
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             traffic: Default::default(),
+            headers: AtomicUsize::new(0),
             large: None,
         }
     }
