@@ -32,6 +32,7 @@ const STATIC_TABLE: u64 = 99;
 const LARGEST_INSERT: u64 = 8 << 10;
 const FLOOD: u64 = 1 << 20;
 const LARGE: u64 = 1 << 20;
+const NO_FIELDS: &[u8] = &[0, 0];
 
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -375,7 +376,7 @@ impl Reader {
         }
         if self.place == Place::Body && kind == FrameType::HEADERS {
             self.state = State::Done;
-            return Ok(Some(Some(Frame::Headers(Bytes::new()))));
+            return Ok(Some(Some(Frame::Headers(Bytes::from_static(NO_FIELDS)))));
         }
         let Ok(length) = read.get_var() else {
             return Ok(None);

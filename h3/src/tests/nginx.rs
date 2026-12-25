@@ -182,8 +182,10 @@ fn padded(kind: u64, length: usize, request: Vec<u8>) -> Vec<u8> {
 #[tokio::test]
 async fn a_request_is_read_as_nginx_reads_it() {
     let zeros = frame(0x1, 1 << 30, &[0; 20_000]);
+    let nameless = [&get(0, 0)[2..], &[0x20, 1, b'v']].concat();
     let cases = [
         (get(0, 0), Status(404)),
+        (whole(0x1, &nameless), Reset(0x102)),
         (padded(0x21, 1 << 20, get(0, 0)), Status(404)),
         (
             [whole(0x21, &[0; 5]).repeat(500), get(0, 0)].concat(),
