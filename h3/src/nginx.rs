@@ -32,6 +32,11 @@ const STATIC_TABLE: u64 = 99;
 const LARGEST_INSERT: u64 = 8 << 10;
 const FLOOD: u64 = 1 << 20;
 const LARGE: u64 = 1 << 20;
+const MOST_FIELDS: usize = 24 << 10;
+const HEADERS_UNCOUNTED: usize = 64 << 10;
+const HEADERS_OF_A_CONNECTION: usize = 256 << 20;
+const COPIES: usize = 2;
+const A_FIELD: usize = 160;
 
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -93,6 +98,28 @@ impl Traffic {
             true => Err(Refusal::Flood),
             false => Ok(()),
         }
+    }
+}
+
+/// What a request's headers take of its connection's memory for them, for as
+/// long as the request lives.
+pub(crate) struct Held {
+    shared: Arc<SharedState>,
+    bytes: usize,
+}
+
+impl Held {
+    fn grow_to(&mut self, bytes: usize) -> bool {
+        let more = bytes.saturating_sub(self.bytes);
+        self.bytes += more;
+        let before = self.shared.headers.fetch_add(more, Ordering::Relaxed);
+        before + more <= HEADERS_OF_A_CONNECTION
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.shared.headers.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -233,6 +260,7 @@ pub(crate) struct Reader {
     state: State,
     limits: Nginx,
     shared: Arc<SharedState>,
+    held: Option<Held>,
 }
 
 impl Reader {
@@ -242,6 +270,7 @@ impl Reader {
             state: State::Head,
             limits,
             shared,
+            held: None,
         }
     }
 
@@ -251,11 +280,16 @@ impl Reader {
             state: State::Head,
             limits,
             shared,
+            held: None,
         }
     }
 
     pub(crate) fn body(&self, bytes: usize) {
         self.shared.traffic.payload(bytes as u64);
+    }
+
+    pub(crate) fn take_held(&mut self) -> Option<Held> {
+        self.held.take()
     }
 
     pub(crate) fn in_a_frame(&self) -> bool {
@@ -346,7 +380,12 @@ impl Reader {
                         Err(Fault::Code(code)) => return Err(Refusal::Code(code)),
                         Ok(()) | Err(Fault::Short) => {}
                     }
+                    if !block.has_room(&self.shared) {
+                        self.state = State::Done;
+                        return Err(Refusal::HeadersTooLarge);
+                    }
                     if whole {
+                        self.held = block.held.take();
                         let block = block.whole().ok_or(Refusal::Code(Code::H3_FRAME_ERROR))?;
                         self.state = State::Head;
                         self.place = Place::Body;
@@ -462,8 +501,10 @@ pub(crate) struct Block {
     next: Next,
     inserted: bool,
     length: usize,
+    fields: usize,
     plain: Vec<u8>,
     unread: Vec<u8>,
+    held: Option<Held>,
 }
 
 impl Block {
@@ -479,6 +520,22 @@ impl Block {
             .map_while(Result::ok);
         let path = fields.find(|field| *field.name == *b":path")?;
         String::from_utf8(path.value.into_owned()).ok()
+    }
+
+    fn has_room(&mut self, shared: &Arc<SharedState>) -> bool {
+        let text = self.plain.len() + self.unread.len();
+        let bytes = text * COPIES + self.fields * A_FIELD;
+        if self.fields > MOST_FIELDS {
+            return false;
+        }
+        if bytes <= HEADERS_UNCOUNTED {
+            return true;
+        }
+        let held = self.held.get_or_insert_with(|| Held {
+            shared: shared.clone(),
+            bytes: 0,
+        });
+        held.grow_to(bytes)
     }
 
     pub(crate) fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {
@@ -513,11 +570,13 @@ impl Block {
             Next::Value => {
                 literal(bytes, 7, largest, &mut self.plain)?;
                 self.next = Next::Field;
+                self.fields += 1;
                 return Ok(());
             }
             Next::Field => match kind {
                 0x80.. => {
                     index(bytes, 6, kind & 0x40 != 0, self.inserted)?;
+                    self.fields += 1;
                     Next::Field
                 }
                 0x40.. => {
@@ -531,6 +590,7 @@ impl Block {
                 }
                 0x10.. => {
                     index(bytes, 4, false, self.inserted)?;
+                    self.fields += 1;
                     Next::Field
                 }
                 _ => {
