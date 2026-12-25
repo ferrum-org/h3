@@ -32,6 +32,7 @@ use crate::{
     config::Nginx,
     connection::ConnectionInner,
     error::ConnectionError,
+    nginx::Large,
     quic::{self},
     shared_state::SharedState,
 };
@@ -49,6 +50,7 @@ pub fn builder() -> Builder {
 /// Builder of HTTP/3 server connections.
 pub struct Builder {
     pub(crate) config: Config,
+    large: Option<Large>,
 }
 
 impl Builder {
@@ -56,6 +58,7 @@ impl Builder {
     pub(super) fn new() -> Self {
         Builder {
             config: Default::default(),
+            large: None,
         }
     }
 
@@ -95,6 +98,13 @@ impl Builder {
     /// Reads the client as nginx does, to the error codes: XRAY-PATCH §6.
     pub fn as_nginx(&mut self, nginx: Nginx) -> &mut Self {
         self.config.nginx = Some(nginx);
+        self
+    }
+
+    /// Lets the requests it tells by their path have 1 MiB of names and values
+    /// past nginx's limits.
+    pub fn large_requests(&mut self, large: Large) -> &mut Self {
+        self.large = Some(large);
         self
     }
 
@@ -151,7 +161,8 @@ impl Builder {
         B: Buf,
     {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let shared = SharedState::default();
+        let mut shared = SharedState::default();
+        shared.large = self.large.clone();
 
         Ok(Connection {
             inner: ConnectionInner::new(conn, Arc::new(shared), self.config).await?,

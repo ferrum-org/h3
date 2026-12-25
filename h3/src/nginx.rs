@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    fmt,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -21,7 +22,7 @@ use crate::{
         stream::StreamType,
         varint::BufExt,
     },
-    qpack::{huffman, prefix_int},
+    qpack::{self, huffman, prefix_int},
     quic::{RecvStream, StreamErrorIncoming},
     shared_state::SharedState,
     stream::BufRecvStream,
@@ -30,6 +31,7 @@ use crate::{
 const STATIC_TABLE: u64 = 99;
 const LARGEST_INSERT: u64 = 8 << 10;
 const FLOOD: u64 = 1 << 20;
+const LARGE: u64 = 1 << 20;
 
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -52,6 +54,25 @@ impl Refusal {
 
 pub(crate) fn stream_error(code: Code) -> InternalConnectionError {
     InternalConnectionError::new(code, "stream error".to_string())
+}
+
+/// Tells by a request's path that its headers may be large.
+#[derive(Clone)]
+pub struct Large(pub Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl fmt::Debug for Large {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Large")
+    }
+}
+
+impl SharedState {
+    fn is_large(&self, block: &Block) -> bool {
+        match (&self.large, block.path()) {
+            (Some(Large(large)), Some(path)) => large(&path),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -310,7 +331,17 @@ impl Reader {
                     *left -= chunk.len() as u64;
                     let whole = *left == 0;
                     self.shared.traffic.payload(chunk.len() as u64);
-                    match block.read(&chunk, self.limits.max_field) {
+                    let mut read = block.read(&chunk, self.limits.max_field);
+                    let refused = matches!(read, Err(Fault::Code(Code::H3_EXCESSIVE_LOAD)));
+                    let over = refused || block.length as u64 > self.limits.max_headers / 2 * 3;
+                    if over && self.limits.max_headers < LARGE && self.shared.is_large(block) {
+                        self.limits.max_field = LARGE;
+                        self.limits.max_headers = LARGE;
+                        if refused {
+                            read = block.read(&[], LARGE);
+                        }
+                    }
+                    match read {
                         Err(Fault::Broken) => return Err(Refusal::Code(Code::H3_INTERNAL_ERROR)),
                         Err(Fault::Code(code)) => return Err(Refusal::Code(code)),
                         Ok(()) | Err(Fault::Short) => {}
@@ -439,6 +470,17 @@ impl Block {
     pub(crate) fn whole(&mut self) -> Option<Vec<u8>> {
         let whole = self.unread.is_empty() && self.next == Next::Field;
         whole.then(|| std::mem::take(&mut self.plain))
+    }
+
+    fn path(&self) -> Option<String> {
+        let mut fields = self.plain.clone();
+        if self.next == Next::Value {
+            fields.push(0);
+        }
+        let read = qpack::decode_stateless(&mut &fields[..], u64::MAX).ok()?;
+        let mut fields = read.fields.into_iter();
+        let path = fields.find(|field| *field.name == *b":path")?;
+        String::from_utf8(path.value.into_owned()).ok()
     }
 
     pub(crate) fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {

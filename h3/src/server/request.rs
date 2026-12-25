@@ -295,7 +295,7 @@ where
             Fields::Dynamic(decoder, block) => {
                 let stream_id = self.request_stream.id().into_inner();
                 let max_size = match self.nginx {
-                    Some(limits) => limits.max_headers.saturating_mul(4),
+                    Some(limits) => limits.max_headers.max(block.len() as u64) * 4,
                     None => self.max_field_section_size,
                 };
                 match decoder.decode(stream_id, &block, max_size).await {

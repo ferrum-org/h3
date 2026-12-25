@@ -115,6 +115,8 @@ and the client's unidirectional streams by nginx 1.30's rules
   `ext::HeadersTooLarge`, to answer with 400 or, knowing its path, to serve;
   a block over 1.5 times `max_headers` is not read to its end, and its request
   is `ext::Malformed` too, without fields;
+- past these limits a request whose path `server::Builder::large_requests`
+  takes may have 1 MiB; a path in the client's dynamic table is not looked up;
 - traffic more than 8 times the payload and 1 MiB closes the connection with
   H3_NO_ERROR, `HTTP/3 flood detected`.
 
