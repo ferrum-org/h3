@@ -15,9 +15,9 @@ mod vas;
 mod decoder;
 mod encoder;
 
-mod prefix_int;
+pub(crate) mod prefix_int;
 mod prefix_string;
-pub(crate) use prefix_string::is_huffman;
+pub(crate) use prefix_string::huffman;
 
 #[cfg(test)]
 mod tests;

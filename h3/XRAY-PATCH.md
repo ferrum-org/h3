@@ -103,6 +103,11 @@ and the client's unidirectional streams by nginx 1.30's rules
   Cancellation and STOP_SENDING H3_NO_ERROR while the client still sends; a
   fault on a unidirectional stream closes the connection, reason
   `stream error`;
+- a unidirectional stream of another type is skipped once the control, encoder
+  and decoder streams are open, and closes the connection before that; so does
+  one QPACK-blocked stream over the limit, reason `too many blocked streams`;
+- a header block is parsed as it comes and kept with its Huffman strings
+  decoded, so `qpack` does not decode them again;
 - unknown frames, and GOAWAY and MAX_PUSH_ID on the control stream, are
   skipped as they come, SETTINGS are read one by one;
 - a name or value over `max_field` is H3_EXCESSIVE_LOAD; names and values over

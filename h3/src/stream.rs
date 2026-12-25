@@ -293,6 +293,10 @@ impl<S, B> AcceptRecvStream<S, B> {
     pub(crate) fn kind(&self) -> Option<&StreamType> {
         self.ty.as_ref()
     }
+
+    pub(crate) fn into_inner(self) -> BufRecvStream<S, B> {
+        self.stream
+    }
 }
 
 impl<S, B> AcceptRecvStream<S, B>

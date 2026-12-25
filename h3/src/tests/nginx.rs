@@ -5,6 +5,7 @@ use http::{Response, StatusCode};
 
 use super::{h3_quinn, Pair};
 use crate::{
+    nginx::Block,
     proto::{stream::StreamType, varint::BufMutExt},
     qpack,
     server::{self, Nginx},
@@ -74,7 +75,11 @@ fn uni(kind: StreamType, frames: &[Vec<u8>]) -> Vec<u8> {
 async fn settle(conn: &quinn::Connection) -> End {
     match tokio::time::timeout(Duration::from_millis(300), conn.closed()).await {
         Ok(quinn::ConnectionError::ApplicationClosed(close)) => {
-            let reasons = ["stream error", "HTTP/3 flood detected"];
+            let reasons = [
+                "stream error",
+                "HTTP/3 flood detected",
+                "too many blocked streams",
+            ];
             let reason = reasons.into_iter().find(|reason| close.reason == *reason);
             Closed(close.error_code.into_inner(), reason.unwrap_or("another"))
         }
@@ -98,7 +103,7 @@ async fn serve(mut server: h3_quinn::Endpoint) {
     let mut unread = Vec::new();
     let conn = server.accept().await.unwrap().await.unwrap();
     let mut incoming = server::builder()
-        .qpack_dynamic_table(4096, 128)
+        .qpack_dynamic_table(4096, 64)
         .as_nginx(Nginx {
             max_field: 8 << 10,
             max_headers: 32 << 10,
@@ -249,6 +254,30 @@ async fn a_unidirectional_stream_is_read_as_nginx_reads_it() {
     for (n, (streams, end)) in cases.into_iter().enumerate() {
         assert_eq!(told(streams, false).await, end, "case {n}");
     }
+    let critical = || {
+        vec![
+            control(&[]),
+            uni(StreamType::ENCODER, &[]),
+            uni(StreamType::DECODER, &[]),
+        ]
+    };
+    for unknown in [0x1, 0x21] {
+        for (missing, end) in [
+            (Some(0), broken(0x103)),
+            (Some(1), broken(0x103)),
+            (Some(2), broken(0x103)),
+            (None, Open),
+        ] {
+            let mut streams = critical();
+            if let Some(missing) = missing {
+                streams.remove(missing);
+            }
+            streams.push([&[unknown][..], &[0; 100_000]].concat());
+            assert_eq!(told(streams, false).await, end, "{unknown:#x}, {missing:?}");
+        }
+    }
+    let flood = [critical(), vec![[&[0x21][..], &[0; 12 << 20]].concat()]].concat();
+    assert_eq!(told(flood, false).await, FLOOD);
     for kind in [0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9] {
         let told = told(vec![control(&[head(kind)])], false).await;
         assert_eq!(told, broken(REFUSED), "{kind:#x}");
@@ -274,5 +303,75 @@ async fn a_unidirectional_stream_is_read_as_nginx_reads_it() {
         send.reset(0u32.into()).unwrap();
         assert_eq!(settle(&conn).await, broken(0x102));
         server.abort();
+    }
+}
+
+#[tokio::test]
+async fn unknown_streams_end_without_a_trace_and_a_reset_one_closes_the_connection() {
+    for (reset, end) in [(false, Open), (true, broken(0x102))] {
+        let mut pair = Pair::default();
+        let server = tokio::spawn(serve(pair.server_inner()));
+        let conn = pair.client_inner().await;
+        let mut kept = Vec::new();
+        for (kind, rest) in [(0x0, &[0x4, 0x0][..]), (0x2, &[]), (0x3, &[])] {
+            let mut send = conn.open_uni().await.unwrap();
+            write(&mut send, &[&[kind][..], rest].concat(), false).await;
+            kept.push(send);
+        }
+        let mut send = conn.open_uni().await.unwrap();
+        write(&mut send, &[0x21, 1, 2, 3], !reset).await;
+        assert_eq!(settle(&conn).await, Open);
+        if reset {
+            send.reset(0u32.into()).unwrap();
+        }
+        assert_eq!(settle(&conn).await, end);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_stream_too_many_closes_the_connection() {
+    for (blocked, end) in [(64, Open), (65, Closed(0x200, "too many blocked streams"))] {
+        let mut pair = Pair::default();
+        let server = tokio::spawn(serve(pair.server_inner()));
+        let conn = pair.client_inner().await;
+        let mut streams = Vec::new();
+        for _ in 0..blocked {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write(&mut send, &whole(0x1, &[0x2, 0x0, 0x80]), false).await;
+            streams.push((send, recv));
+        }
+        assert_eq!(settle(&conn).await, end, "{blocked}");
+        server.abort();
+    }
+}
+
+#[test]
+fn a_header_block_is_the_same_however_it_comes() {
+    let long = "a value longer than a prefix ".repeat(9);
+    let fields = [
+        (":method", "GET"),
+        (":path", "/a?b=c"),
+        ("x-first", "~~~~"),
+        ("referer", &long),
+        ("x-an-empty-one", ""),
+    ];
+    let fields = fields.map(|(name, value)| qpack::HeaderField::new(name, value));
+    let mut coded = Vec::new();
+    qpack::encode_stateless(&mut coded, &fields).unwrap();
+    let uncoded = b"\x23abc\x03def\x51\x04/abc";
+    coded.extend_from_slice(uncoded);
+    let mut expected = fields.to_vec();
+    expected.push(qpack::HeaderField::new("abc", "def"));
+    expected.push(qpack::HeaderField::new(":path", "/abc"));
+    for size in 1..=coded.len() {
+        let mut block = Block::default();
+        for piece in coded.chunks(size) {
+            let _ = block.read(piece, 8 << 10);
+        }
+        let plain = block.whole().expect("a whole block");
+        let decoded = qpack::decode_stateless(&mut &plain[..], 1 << 16).unwrap();
+        assert_eq!(decoded.fields, expected, "by {size}");
+        assert!(plain.ends_with(uncoded));
     }
 }

@@ -481,6 +481,10 @@ where
                     let refused = nginx::stream_error(Code::H3_STREAM_CREATION_ERROR);
                     return Err(self.handle_connection_error(refused));
                 }
+                if !nginx::is_critical(resolved.kind()) {
+                    self.nginx_streams.unknown.push(resolved.into_inner());
+                    continue;
+                }
                 match resolved.into_stream() {
                     AcceptedRecvStream::Control(control) => {
                         let reader = nginx::Reader::control(self.shared.clone(), limits);

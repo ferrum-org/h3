@@ -1,6 +1,7 @@
 //! How nginx 1.30 reads an HTTP/3 client: XRAY-PATCH §6.
 
 use std::{
+    borrow::Cow,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -20,13 +21,12 @@ use crate::{
         stream::StreamType,
         varint::BufExt,
     },
-    qpack::is_huffman,
+    qpack::{huffman, prefix_int},
     quic::{RecvStream, StreamErrorIncoming},
     shared_state::SharedState,
     stream::BufRecvStream,
 };
 
-const PIECE: usize = 4 << 10;
 const STATIC_TABLE: u64 = 99;
 const LARGEST_INSERT: u64 = 8 << 10;
 const FLOOD: u64 = 1 << 20;
@@ -75,9 +75,19 @@ impl Traffic {
     }
 }
 
+const ALL_CRITICAL: u8 = 7;
+
+pub(crate) fn is_critical(kind: Option<&StreamType>) -> bool {
+    matches!(
+        kind,
+        Some(&StreamType::CONTROL | &StreamType::ENCODER | &StreamType::DECODER)
+    )
+}
+
 pub(crate) struct Streams<S, B> {
     seen: u8,
     pub(crate) decoder: Option<BufRecvStream<S, B>>,
+    pub(crate) unknown: Vec<BufRecvStream<S, B>>,
     instruction: Vec<u8>,
 }
 
@@ -86,6 +96,7 @@ impl<S, B> Default for Streams<S, B> {
         Self {
             seen: 0,
             decoder: None,
+            unknown: Vec::new(),
             instruction: Vec::new(),
         }
     }
@@ -97,7 +108,7 @@ impl<S, B> Streams<S, B> {
             Some(&StreamType::CONTROL) => 1,
             Some(&StreamType::ENCODER) => 2,
             Some(&StreamType::DECODER) => 4,
-            _ => return false,
+            _ => return self.seen == ALL_CRITICAL,
         };
         let new = self.seen & one == 0;
         self.seen |= one;
@@ -107,6 +118,11 @@ impl<S, B> Streams<S, B> {
 
 impl<S: RecvStream, B> Streams<S, B> {
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>, traffic: &Traffic) -> Result<(), Refusal> {
+        for at in (0..self.unknown.len()).rev() {
+            if skip(cx, &mut self.unknown[at], traffic)?.is_ready() {
+                self.unknown.swap_remove(at);
+            }
+        }
         let Some(decoder) = &mut self.decoder else {
             return Ok(());
         };
@@ -136,6 +152,26 @@ impl<S: RecvStream, B> Streams<S, B> {
                 Poll::Ready(Err(_)) => return Err(Refusal::Code(Code::H3_INTERNAL_ERROR)),
                 Poll::Pending => return Ok(()),
             }
+        }
+    }
+}
+
+fn skip<S: RecvStream, B>(
+    cx: &mut Context<'_>,
+    stream: &mut BufRecvStream<S, B>,
+    traffic: &Traffic,
+) -> Result<Poll<()>, Refusal> {
+    loop {
+        while let Some(chunk) = stream.take_chunk(usize::MAX) {
+            traffic.overhead(chunk.len() as u64)?;
+        }
+        if stream.is_eos() {
+            return Ok(Poll::Ready(()));
+        }
+        match stream.poll_read(cx) {
+            Poll::Ready(Ok(_)) => {}
+            Poll::Ready(Err(_)) => return Err(Refusal::Code(Code::H3_INTERNAL_ERROR)),
+            Poll::Pending => return Ok(Poll::Pending),
         }
     }
 }
@@ -275,18 +311,15 @@ impl Reader {
                     let whole = *left == 0;
                     self.shared.traffic.payload(chunk.len() as u64);
                     match block.read(&chunk, self.limits.max_field) {
-                        Ok(()) if whole => {
-                            let block = block.pieces.concat();
-                            self.state = State::Head;
-                            self.place = Place::Body;
-                            return Ok(Some(Frame::Headers(block.into())));
-                        }
-                        Err(Fault::Short) if whole => {
-                            return Err(Refusal::Code(Code::H3_FRAME_ERROR))
-                        }
                         Err(Fault::Broken) => return Err(Refusal::Code(Code::H3_INTERNAL_ERROR)),
                         Err(Fault::Code(code)) => return Err(Refusal::Code(code)),
                         Ok(()) | Err(Fault::Short) => {}
+                    }
+                    if whole {
+                        let block = block.whole().ok_or(Refusal::Code(Code::H3_FRAME_ERROR))?;
+                        self.state = State::Head;
+                        self.place = Place::Body;
+                        return Ok(Some(Frame::Headers(block.into())));
                     }
                     if block.length as u64 > self.limits.max_headers / 2 * 3 {
                         self.state = State::Done;
@@ -361,19 +394,17 @@ pub(crate) enum Fault {
     Code(Code),
 }
 
-pub(crate) fn encoder_instruction(bytes: &mut &[u8]) -> Result<(), Fault> {
-    match first(bytes)? {
-        0x80.. => {
-            integer(bytes, 6)?;
-            literal(bytes, 7, LARGEST_INSERT)?;
-        }
-        0x40.. => {
-            name(bytes, 5, LARGEST_INSERT)?;
-            literal(bytes, 7, LARGEST_INSERT)?;
-        }
-        _ => {
-            integer(bytes, 5)?;
-        }
+pub(crate) fn encoder_instruction(bytes: &mut &[u8], plain: &mut Vec<u8>) -> Result<(), Fault> {
+    let start = *bytes;
+    let kind = first(start)?;
+    if kind & 0xc0 == 0x40 {
+        name(bytes, 5, LARGEST_INSERT, plain)?;
+    } else {
+        integer(bytes, if kind & 0x80 != 0 { 6 } else { 5 })?;
+        plain.extend_from_slice(&start[..start.len() - bytes.len()]);
+    }
+    if kind & 0xc0 != 0 {
+        literal(bytes, 7, LARGEST_INSERT, plain)?;
     }
     Ok(())
 }
@@ -387,55 +418,90 @@ pub(crate) fn decoder_instruction(bytes: &mut &[u8]) -> Result<(), Fault> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Next {
+    #[default]
+    Prefix,
+    Field,
+    Value,
+}
+
 #[derive(Default)]
-struct Block {
-    table: Option<bool>,
+pub(crate) struct Block {
+    next: Next,
+    inserted: bool,
     length: usize,
-    pieces: Vec<Vec<u8>>,
+    plain: Vec<u8>,
     unread: Vec<u8>,
 }
 
 impl Block {
-    fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {
+    pub(crate) fn whole(&mut self) -> Option<Vec<u8>> {
+        let whole = self.unread.is_empty() && self.next == Next::Field;
+        whole.then(|| std::mem::take(&mut self.plain))
+    }
+
+    pub(crate) fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {
         self.length += chunk.len();
-        self.unread.extend_from_slice(chunk);
-        let mut rest = &self.unread[..];
-        let end = parse(&mut self.table, &mut rest, largest);
-        let read = self.unread.len() - rest.len();
-        let mut read = &self.unread[..read];
-        while !read.is_empty() {
-            let mut last = match self.pieces.pop() {
-                Some(last) if last.len() < PIECE => last,
-                full => {
-                    self.pieces.extend(full);
-                    Vec::with_capacity(PIECE)
-                }
-            };
-            let (here, more) = read.split_at(read.len().min(PIECE - last.len()));
-            last.extend_from_slice(here);
-            read = more;
-            self.pieces.push(last);
-        }
-        if rest.len() < self.unread.len() {
-            self.unread = rest.to_vec();
-        }
+        let mut unread = std::mem::take(&mut self.unread);
+        unread.extend_from_slice(chunk);
+        let mut rest = &unread[..];
+        let end = loop {
+            let mut next = rest;
+            if let Err(fault) = self.step(&mut next, largest) {
+                break Err(fault);
+            }
+            rest = next;
+            if rest.is_empty() {
+                break Ok(());
+            }
+        };
+        let read = unread.len() - rest.len();
+        unread.drain(..read);
+        self.unread = unread;
         end
     }
-}
 
-fn parse(table: &mut Option<bool>, unread: &mut &[u8], largest: u64) -> Result<(), Fault> {
-    let mut next = *unread;
-    let inserted = match *table {
-        Some(inserted) => inserted,
-        None => *table.insert(prefix(&mut next)?),
-    };
-    loop {
-        *unread = next;
-        field(&mut next, largest, inserted)?;
-        if next.is_empty() {
-            *unread = next;
-            return Ok(());
-        }
+    fn step(&mut self, bytes: &mut &[u8], largest: u64) -> Result<(), Fault> {
+        let start = *bytes;
+        let kind = first(start)?;
+        self.next = match self.next {
+            Next::Prefix => {
+                self.inserted = prefix(bytes)?;
+                Next::Field
+            }
+            Next::Value => {
+                literal(bytes, 7, largest, &mut self.plain)?;
+                self.next = Next::Field;
+                return Ok(());
+            }
+            Next::Field => match kind {
+                0x80.. => {
+                    index(bytes, 6, kind & 0x40 != 0, self.inserted)?;
+                    Next::Field
+                }
+                0x40.. => {
+                    index(bytes, 4, kind & 0x10 != 0, self.inserted)?;
+                    Next::Value
+                }
+                0x20.. => {
+                    name(bytes, 3, largest, &mut self.plain)?;
+                    self.next = Next::Value;
+                    return Ok(());
+                }
+                0x10.. => {
+                    index(bytes, 4, false, self.inserted)?;
+                    Next::Field
+                }
+                _ => {
+                    index(bytes, 3, false, self.inserted)?;
+                    Next::Value
+                }
+            },
+        };
+        self.plain
+            .extend_from_slice(&start[..start.len() - bytes.len()]);
+        Ok(())
     }
 }
 
@@ -455,30 +521,6 @@ fn index(bytes: &mut &[u8], prefix: u32, of_static: bool, inserted: bool) -> Res
         true => Ok(()),
         false => Err(Fault::Code(Code::QPACK_DECOMPRESSION_FAILED)),
     }
-}
-
-fn field(bytes: &mut &[u8], largest: u64, inserted: bool) -> Result<(), Fault> {
-    match first(bytes)? {
-        kind @ 0x80.. => {
-            index(bytes, 6, kind & 0x40 != 0, inserted)?;
-        }
-        kind @ 0x40.. => {
-            index(bytes, 4, kind & 0x10 != 0, inserted)?;
-            literal(bytes, 7, largest)?;
-        }
-        0x20.. => {
-            name(bytes, 3, largest)?;
-            literal(bytes, 7, largest)?;
-        }
-        0x10.. => {
-            index(bytes, 4, false, inserted)?;
-        }
-        _ => {
-            index(bytes, 3, false, inserted)?;
-            literal(bytes, 7, largest)?;
-        }
-    }
-    Ok(())
 }
 
 fn first(bytes: &[u8]) -> Result<u8, Fault> {
@@ -506,23 +548,32 @@ fn integer(bytes: &mut &[u8], prefix: u32) -> Result<u64, Fault> {
     Err(Fault::Code(Code::H3_EXCESSIVE_LOAD))
 }
 
-fn name(bytes: &mut &[u8], prefix: u32, largest: u64) -> Result<(), Fault> {
-    match literal(bytes, prefix, largest)? {
+fn name(bytes: &mut &[u8], prefix: u32, largest: u64, plain: &mut Vec<u8>) -> Result<(), Fault> {
+    match literal(bytes, prefix, largest, plain)? {
         0 => Err(Fault::Broken),
         _ => Ok(()),
     }
 }
 
-fn literal(bytes: &mut &[u8], prefix: u32, largest: u64) -> Result<u64, Fault> {
-    let huffman = first(bytes)? >> prefix & 1 == 1;
+fn literal(
+    bytes: &mut &[u8],
+    prefix: u32,
+    largest: u64,
+    plain: &mut Vec<u8>,
+) -> Result<u64, Fault> {
+    let kind = first(bytes)?;
     let length = integer(bytes, prefix)?;
     if length > largest {
         return Err(Fault::Code(Code::H3_EXCESSIVE_LOAD));
     }
     let (text, rest) = (bytes.split_at_checked(length as usize)).ok_or(Fault::Short)?;
     *bytes = rest;
-    match huffman && !is_huffman(text) {
-        true => Err(Fault::Broken),
-        false => Ok(length),
-    }
+    let decoded = match kind >> prefix & 1 {
+        0 => Cow::Borrowed(text),
+        _ => Cow::Owned(huffman(text).ok_or(Fault::Broken)?),
+    };
+    let uncoded = kind >> prefix & !1;
+    prefix_int::encode(prefix as u8, uncoded, decoded.len() as u64, plain);
+    plain.extend_from_slice(&decoded);
+    Ok(length)
 }

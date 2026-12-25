@@ -100,9 +100,10 @@ impl Decoder {
                 Ok(decoded) => break decoded,
                 Err(dynamic_qpack::DecoderError::MissingRefs(required)) => {
                     let Some(_blocked) = Blocked::enter(&self.blocked, self.max_blocked) else {
-                        return Err(decompression_failed(
-                            "too many QPACK-blocked streams".to_string(),
-                        ));
+                        return Err(DecodeError::Connection(InternalConnectionError::new(
+                            Code::QPACK_DECOMPRESSION_FAILED,
+                            "too many blocked streams".to_string(),
+                        )));
                     };
                     if inserted.wait_for(|count| *count >= required).await.is_err() {
                         return Err(DecodeError::Connection(InternalConnectionError::new(
@@ -181,19 +182,22 @@ impl<S> Driver<S> {
         let bytes = std::mem::take(&mut self.encoder_bytes);
         let mut rest = &bytes[..];
         let mut inserts = 0;
+        let mut whole = Vec::new();
         let refused = loop {
-            let mut next = rest;
-            match nginx::encoder_instruction(&mut next) {
-                Ok(()) => inserts += usize::from(rest[0] & 0xe0 != NOT_AN_INSERT),
-                Err(nginx::Fault::Short) => break None,
-                Err(nginx::Fault::Broken) => break Some(Code::H3_GENERAL_PROTOCOL_ERROR),
-                Err(nginx::Fault::Code(code)) => break Some(code),
+            let (mut next, read) = (rest, whole.len());
+            if let Err(fault) = nginx::encoder_instruction(&mut next, &mut whole) {
+                whole.truncate(read);
+                break match fault {
+                    nginx::Fault::Short => None,
+                    nginx::Fault::Broken => Some(Code::H3_GENERAL_PROTOCOL_ERROR),
+                    nginx::Fault::Code(code) => Some(code),
+                };
             }
+            inserts += usize::from(rest[0] & 0xe0 != NOT_AN_INSERT);
             rest = next;
         };
         let expected = *self.inserted.borrow() + inserts;
-        let whole = bytes.len() - rest.len();
-        self.encoder_bytes = bytes[..whole].to_vec();
+        self.encoder_bytes = whole;
         self.on_encoder_bytes()
             .map_err(|e| nginx::stream_error(e.code))?;
         if let Some(code) = refused {

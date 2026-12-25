@@ -39,8 +39,12 @@ impl std::fmt::Display for Error {
     }
 }
 
-pub fn is_huffman(text: &[u8]) -> bool {
-    text.to_vec().hpack_decode().all(|byte| byte.is_ok())
+pub fn huffman(text: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(text.len() / 5 * 8 + 1);
+    for byte in text.to_vec().hpack_decode() {
+        decoded.push(byte.ok()?);
+    }
+    Some(decoded)
 }
 
 pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
