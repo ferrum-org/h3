@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc, task::Poll};
 
 use bytes::Buf;
 use http::{Request, StatusCode};
@@ -72,9 +72,22 @@ where
     /// Returns a future to await the request headers and return a `Request` object
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn resolve_request(
-        mut self,
+        self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        let frame = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx)).await;
+        self.resolve_request_before(std::future::pending()).await
+    }
+
+    /// Resolves the request headers unless `late` completes first: the stream is then refused with
+    /// `H3_GENERAL_PROTOCOL_ERROR`, as nginx refuses one past its `client_header_timeout`
+    pub async fn resolve_request_before(
+        mut self,
+        late: impl Future<Output = ()>,
+    ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
+        let mut late = std::pin::pin!(late);
+        let frame = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx));
+        let Some(frame) = before(frame, late.as_mut()).await else {
+            return Err(self.refuse(Code::H3_GENERAL_PROTOCOL_ERROR));
+        };
         if let Err(FrameStreamError::Proto(FrameProtocolError::Refused(nginx::Refusal::Flood))) =
             frame
         {
@@ -83,7 +96,7 @@ where
             return Err(flood);
         }
         let req = self.accept_with_frame(frame)?;
-        Ok(req.resolve().await?)
+        req.resolve_before(late).await
     }
 
     /// Accepts a http request where the first frame has already been read and decoded.
@@ -232,6 +245,17 @@ where
     held: Option<Held>,
 }
 
+async fn before<F: Future + Unpin>(
+    mut future: F,
+    mut late: Pin<&mut impl Future<Output = ()>>,
+) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match Pin::new(&mut future).poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => late.as_mut().poll(cx).map(|()| None),
+    })
+    .await
+}
+
 fn refuse<S: SendStream<B> + quic::RecvStream, B: Buf>(
     stream: &mut FrameStream<S, B>,
     decoder: Option<&dynamic_qpack::Decoder>,
@@ -292,7 +316,15 @@ where
     /// Finishes the resolution of the request
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn resolve(
+        self,
+    ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
+        self.resolve_before(std::pin::pin!(std::future::pending()))
+            .await
+    }
+
+    async fn resolve_before(
         mut self,
+        late: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
         let mut too_large = false;
         let decoded = match self.fields {
@@ -303,7 +335,13 @@ where
                     Some(limits) => limits.max_headers.max(block.len() as u64) * 4,
                     None => self.max_field_section_size,
                 };
-                match decoder.decode(stream_id, &block, max_size).await {
+                let decoding = std::pin::pin!(decoder.decode(stream_id, &block, max_size));
+                let Some(decoded) = before(decoding, late).await else {
+                    let stream = &mut self.request_stream.inner.stream;
+                    let code = Code::H3_GENERAL_PROTOCOL_ERROR;
+                    return Err(refuse(stream, Some(&decoder), code));
+                };
+                match decoded {
                     Ok(decoded) => {
                         let (text, count) = (sent(&decoded), decoded.fields.len());
                         let limit = self.nginx.map(|limits| limits.max_headers);

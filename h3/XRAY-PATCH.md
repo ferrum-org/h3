@@ -138,3 +138,13 @@ Tests: `tests/nginx.rs`, its codes taken from nginx 1.30.9 with
 `return 404`; `an_unknown_frame_is_dropped_as_it_comes`,
 `a_frame_over_the_limit_is_refused`,
 `more_fields_than_a_map_holds_are_an_error`.
+
+## 7. A request that does not come in time
+
+`src/server/request.rs` (`RequestResolver::resolve_request_before`): a caller
+that dropped `resolve_request` at its deadline ended the stream with a FIN and
+STOP_SENDING 0. nginx (`client_header_timeout`) resets it with
+H3_GENERAL_PROTOCOL_ERROR, stops it with H3_NO_ERROR, cancels it on the decoder
+stream, and goes on with the connection; so does this, also while the headers
+wait for the dynamic table. Test:
+`tests::nginx::a_request_past_its_time_is_refused_and_the_connection_goes_on`.

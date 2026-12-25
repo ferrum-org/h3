@@ -357,6 +357,43 @@ async fn a_blocked_stream_too_many_closes_the_connection() {
     }
 }
 
+#[tokio::test]
+async fn a_request_past_its_time_is_refused_and_the_connection_goes_on() {
+    let mut pair = Pair::default();
+    let mut server = pair.server_inner();
+    let server = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut incoming = server::builder()
+            .qpack_dynamic_table(4096, 64)
+            .as_nginx(Nginx {
+                max_field: 8 << 10,
+                max_headers: 32 << 10,
+            })
+            .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        while let Ok(Some(resolver)) = incoming.accept().await {
+            let late = tokio::time::sleep(Duration::from_millis(50));
+            tokio::spawn(async move { resolver.resolve_request_before(late).await.map(drop) });
+        }
+    });
+    let conn = pair.client_inner().await;
+    let unfinished = get(0, 0)[..5].to_vec();
+    let blocked = whole(0x1, &[0x2, 0x0, 0x80]);
+    for request in [unfinished, blocked] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write(&mut send, &request, false).await;
+        assert_eq!(send.stopped().await, Ok(Some(0x100u32.into())));
+        let reset = quinn::ReadError::Reset(0x101u32.into());
+        assert_eq!(
+            recv.read_to_end(9).await,
+            Err(quinn::ReadToEndError::Read(reset))
+        );
+    }
+    assert_eq!(settle(&conn).await, Open);
+    server.abort();
+}
+
 fn large(indexed: usize, values: usize) -> Vec<u8> {
     const AGE_0: u8 = 0xc2;
     let mut block = b"\0\0\xd1\xd7\x50\x09localhost\x51\x06/large".to_vec();
