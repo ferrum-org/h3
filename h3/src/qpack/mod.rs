@@ -1,5 +1,5 @@
 pub use self::{
-    decoder::{decode_stateless, Decoded, DecoderError},
+    decoder::{decode_stateless, stateless_fields, Decoded, DecoderError},
     encoder::{encode_stateless, EncoderError},
     field::HeaderField,
 };

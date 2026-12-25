@@ -473,12 +473,10 @@ impl Block {
     }
 
     fn path(&self) -> Option<String> {
-        let mut fields = self.plain.clone();
-        if self.next == Next::Value {
-            fields.push(0);
-        }
-        let read = qpack::decode_stateless(&mut &fields[..], u64::MAX).ok()?;
-        let mut fields = read.fields.into_iter();
+        let mut plain = &self.plain[..];
+        let mut fields = qpack::stateless_fields(&mut plain)
+            .ok()?
+            .map_while(Result::ok);
         let path = fields.find(|field| *field.name == *b":path")?;
         String::from_utf8(path.value.into_owned()).ok()
     }
