@@ -123,6 +123,8 @@ and the client's unidirectional streams by nginx 1.30's rules
 - the headers of a connection's requests take 256 MiB of memory together,
   counted as they are parsed: twice their text and 160 bytes a field, for a
   request over 64 KiB by that count, until its `http::Request` is dropped; a
+  field from the client's table counts by its whole name and value once it is
+  decoded, before the request is made of it; a
   request past that, or with too many fields, is answered as one over
   `max_headers`, and the others go on;
 - traffic more than 8 times the payload and 1 MiB closes the connection with

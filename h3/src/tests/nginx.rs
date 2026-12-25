@@ -99,14 +99,18 @@ async fn write(send: &mut quinn::SendStream, bytes: &[u8], fin: bool) {
     }
 }
 
-async fn serve(mut server: h3_quinn::Endpoint) {
+async fn serve(server: h3_quinn::Endpoint) {
+    serve_up_to(32 << 10, server).await;
+}
+
+async fn serve_up_to(max_headers: u64, mut server: h3_quinn::Endpoint) {
     let mut unread = Vec::new();
     let conn = server.accept().await.unwrap().await.unwrap();
     let mut incoming = server::builder()
         .qpack_dynamic_table(4096, 64)
         .as_nginx(Nginx {
             max_field: 8 << 10,
-            max_headers: 32 << 10,
+            max_headers,
         })
         .large_requests(Large(Arc::new(|path| path == "/large")))
         .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
@@ -120,6 +124,9 @@ async fn serve(mut server: h3_quinn::Endpoint) {
                 .get::<crate::ext::HeadersTooLarge>()
                 .is_some()
                 && request.uri().path() != "/large";
+            if request.uri().path() == "/held" {
+                return std::future::pending().await;
+            }
             drop(request);
             let status = match large {
                 true => StatusCode::BAD_REQUEST,
@@ -412,6 +419,32 @@ async fn the_headers_of_a_connection_are_bounded_together() {
     answers.spawn(answer);
     assert_eq!(settle(&conn).await, Open);
     assert!(answers.try_join_next().is_none(), "its place is not free");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_field_of_the_table_counts_by_its_whole_value() {
+    const VALUE: usize = 4000;
+    const FIT: usize = 32;
+    let mut pair = Pair::default();
+    let server = tokio::spawn(serve_up_to(1 << 20, pair.server_inner()));
+    let conn = pair.client_inner().await;
+    let mut encoder = conn.open_uni().await.unwrap();
+    let table_of_4096_and_x = b"\x02\x3f\xe1\x1f\x41x\x7f\xa1\x1e";
+    let insert = [&table_of_4096_and_x[..], &[b'v'; VALUE]].concat();
+    encoder.write_all(&insert).await.unwrap();
+    let path = b"\x02\0\xd1\xd7\x50\x09localhost\x51\x05/held";
+    let held = whole(0x1, &[&path[..], &[0x80; 1000]].concat());
+    let mut answers = tokio::task::JoinSet::new();
+    for _ in 0..=FIT {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write(&mut send, &held, true).await;
+        answers.spawn(async move { recv.read_to_end(1 << 16).await.unwrap() });
+    }
+    let answer = tokio::time::timeout(Duration::from_secs(5), answers.join_next()).await;
+    assert!(!answer.unwrap().unwrap().unwrap().is_empty());
+    assert_eq!(settle(&conn).await, Open);
+    assert!(answers.try_join_next().is_none(), "a neighbour is refused");
     server.abort();
 }
 

@@ -109,16 +109,35 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    pub(crate) fn has_room(
+        held: &mut Option<Self>,
+        shared: &Arc<SharedState>,
+        text: usize,
+        fields: usize,
+    ) -> bool {
+        let bytes = text * COPIES + fields * A_FIELD;
+        if fields > MOST_FIELDS {
+            return false;
+        }
+        if bytes <= HEADERS_UNCOUNTED {
+            return true;
+        }
+        let held = held.get_or_insert_with(|| Held {
+            shared: shared.clone(),
+            bytes: 0,
+        });
+        held.grow_to(bytes)
+    }
+
     fn grow_to(&mut self, bytes: usize) -> bool {
         let more = bytes.saturating_sub(self.bytes);
-        let grown = |held: usize| Some(held + more).filter(|&held| held <= HEADERS_OF_A_CONNECTION);
-        let taken = (self.shared.headers)
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, grown)
-            .is_ok();
-        if taken {
+        let within = |held: usize| Some(held + more).filter(|&all| all <= HEADERS_OF_A_CONNECTION);
+        let headers = &self.shared.headers;
+        let grown = headers.fetch_update(Ordering::Relaxed, Ordering::Relaxed, within);
+        if grown.is_ok() {
             self.bytes += more;
         }
-        taken
+        grown.is_ok()
     }
 }
 
@@ -529,18 +548,7 @@ impl Block {
 
     fn has_room(&mut self, shared: &Arc<SharedState>) -> bool {
         let text = self.plain.len() + self.unread.len();
-        let bytes = text * COPIES + self.fields * A_FIELD;
-        if self.fields > MOST_FIELDS {
-            return false;
-        }
-        if bytes <= HEADERS_UNCOUNTED {
-            return true;
-        }
-        let held = self.held.get_or_insert_with(|| Held {
-            shared: shared.clone(),
-            bytes: 0,
-        });
-        held.grow_to(bytes)
+        Held::has_room(&mut self.held, shared, text, self.fields)
     }
 
     pub(crate) fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {
