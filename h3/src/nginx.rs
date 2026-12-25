@@ -103,19 +103,41 @@ const HEADERS_OF_A_CONNECTION: usize = 256 << 20;
 const COPIES: usize = 2;
 const A_FIELD: usize = 160;
 
-/// What a request's headers take of its connection's memory for them, for as
-/// long as the request lives.
 pub(crate) struct Held {
     shared: Arc<SharedState>,
     bytes: usize,
 }
 
 impl Held {
+    pub(crate) fn has_room(
+        held: &mut Option<Self>,
+        shared: &Arc<SharedState>,
+        text: usize,
+        fields: usize,
+    ) -> bool {
+        let bytes = text * COPIES + fields * A_FIELD;
+        if fields > MOST_FIELDS {
+            return false;
+        }
+        if bytes <= HEADERS_UNCOUNTED {
+            return true;
+        }
+        let held = held.get_or_insert_with(|| Held {
+            shared: shared.clone(),
+            bytes: 0,
+        });
+        held.grow_to(bytes)
+    }
+
     fn grow_to(&mut self, bytes: usize) -> bool {
         let more = bytes.saturating_sub(self.bytes);
-        self.bytes += more;
-        let before = self.shared.headers.fetch_add(more, Ordering::Relaxed);
-        before + more <= HEADERS_OF_A_CONNECTION
+        let within = |held: usize| Some(held + more).filter(|&all| all <= HEADERS_OF_A_CONNECTION);
+        let headers = &self.shared.headers;
+        let grown = headers.fetch_update(Ordering::Relaxed, Ordering::Relaxed, within);
+        if grown.is_ok() {
+            self.bytes += more;
+        }
+        grown.is_ok()
     }
 }
 
@@ -526,18 +548,7 @@ impl Block {
 
     fn has_room(&mut self, shared: &Arc<SharedState>) -> bool {
         let text = self.plain.len() + self.unread.len();
-        let bytes = text * COPIES + self.fields * A_FIELD;
-        if self.fields > MOST_FIELDS {
-            return false;
-        }
-        if bytes <= HEADERS_UNCOUNTED {
-            return true;
-        }
-        let held = self.held.get_or_insert_with(|| Held {
-            shared: shared.clone(),
-            bytes: 0,
-        });
-        held.grow_to(bytes)
+        Held::has_room(&mut self.held, shared, text, self.fields)
     }
 
     pub(crate) fn read(&mut self, chunk: &[u8], largest: u64) -> Result<(), Fault> {

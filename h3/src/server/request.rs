@@ -17,7 +17,7 @@ use crate::{
         Code, StreamError,
     },
     frame::{FrameProtocolError, FrameStream, FrameStreamError},
-    nginx,
+    nginx::{self, Held},
     proto::{
         frame::{Frame, PayloadLen},
         headers::Header,
@@ -229,7 +229,7 @@ where
     fields: Fields,
     max_field_section_size: u64,
     nginx: Option<Nginx>,
-    held: Option<nginx::Held>,
+    held: Option<Held>,
 }
 
 fn refuse<S: SendStream<B> + quic::RecvStream, B: Buf>(
@@ -305,9 +305,13 @@ where
                 };
                 match decoder.decode(stream_id, &block, max_size).await {
                     Ok(decoded) => {
+                        let (text, count) = (sent(&decoded), decoded.fields.len());
                         let limit = self.nginx.map(|limits| limits.max_headers);
-                        too_large = limit.is_some_and(|limit| sent(&decoded) > limit);
-                        Ok(decoded)
+                        too_large = limit.is_some_and(|limit| text > limit);
+                        let shared = &self.request_stream.inner.conn_state;
+                        let room = limit.is_none()
+                            || Held::has_room(&mut self.held, shared, text as usize, count);
+                        room.then_some(decoded).ok_or(text)
                     }
                     Err(DecodeError::HeaderTooLong(size)) => Err(size),
                     Err(DecodeError::Block(e)) if self.nginx.is_some() => {
