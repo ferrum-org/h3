@@ -103,8 +103,6 @@ const HEADERS_OF_A_CONNECTION: usize = 256 << 20;
 const COPIES: usize = 2;
 const A_FIELD: usize = 160;
 
-/// What a request's headers take of its connection's memory for them, for as
-/// long as the request lives.
 pub(crate) struct Held {
     shared: Arc<SharedState>,
     bytes: usize,
@@ -113,9 +111,14 @@ pub(crate) struct Held {
 impl Held {
     fn grow_to(&mut self, bytes: usize) -> bool {
         let more = bytes.saturating_sub(self.bytes);
-        self.bytes += more;
-        let before = self.shared.headers.fetch_add(more, Ordering::Relaxed);
-        before + more <= HEADERS_OF_A_CONNECTION
+        let grown = |held: usize| Some(held + more).filter(|&held| held <= HEADERS_OF_A_CONNECTION);
+        let taken = (self.shared.headers)
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, grown)
+            .is_ok();
+        if taken {
+            self.bytes += more;
+        }
+        taken
     }
 }
 

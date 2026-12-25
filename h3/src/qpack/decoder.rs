@@ -235,7 +235,6 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
     })
 }
 
-/// The fields one by one, none of them kept.
 pub fn stateless_fields<T: Buf>(
     buf: &mut T,
 ) -> Result<impl Iterator<Item = Result<HeaderField, DecoderError>> + '_, DecoderError> {

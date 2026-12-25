@@ -24,7 +24,6 @@ pub struct SharedState {
     /// Waker for the connection
     waker: AtomicWaker,
     pub(crate) traffic: crate::nginx::Traffic,
-    /// The memory the requests' headers take
     pub(crate) headers: AtomicUsize,
     pub(crate) large: Option<crate::nginx::Large>,
 }

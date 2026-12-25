@@ -480,7 +480,6 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
-    /// More fields than a `HeaderMap` holds.
     TooMany,
 }
 
