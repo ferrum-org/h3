@@ -253,6 +253,14 @@ fn sent(decoded: &qpack::Decoded) -> u64 {
         .sum()
 }
 
+fn unread_request() -> Request<()> {
+    let mut request = Request::new(());
+    *request.version_mut() = http::Version::HTTP_3;
+    request.extensions_mut().insert(crate::ext::Malformed);
+    request.extensions_mut().insert(crate::ext::HeadersTooLarge);
+    request
+}
+
 enum Fields {
     Decoded(Result<qpack::Decoded, u64>),
     Dynamic(Arc<dynamic_qpack::Decoder>, bytes::Bytes),
@@ -281,6 +289,7 @@ where
     pub async fn resolve(
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
+        let mut too_large = false;
         let decoded = match self.fields {
             Fields::Decoded(decoded) => decoded,
             Fields::Dynamic(decoder, block) => {
@@ -290,10 +299,11 @@ where
                     None => self.max_field_section_size,
                 };
                 match decoder.decode(stream_id, &block, max_size).await {
-                    Ok(decoded) => match self.nginx {
-                        Some(limits) if sent(&decoded) > limits.max_headers => Err(sent(&decoded)),
-                        _ => Ok(decoded),
-                    },
+                    Ok(decoded) => {
+                        let limit = self.nginx.map(|limits| limits.max_headers);
+                        too_large = limit.is_some_and(|limit| sent(&decoded) > limit);
+                        Ok(decoded)
+                    }
                     Err(DecodeError::HeaderTooLong(size)) => Err(size),
                     Err(DecodeError::Block(e)) if self.nginx.is_some() => {
                         let stream = &mut self.request_stream.inner.stream;
@@ -307,13 +317,7 @@ where
         };
         let fields = match decoded {
             Ok(v) => v.fields,
-            Err(_) if self.nginx.is_some() => {
-                let mut request = Request::new(());
-                *request.version_mut() = http::Version::HTTP_3;
-                request.extensions_mut().insert(crate::ext::Malformed);
-                request.extensions_mut().insert(crate::ext::HeadersTooLarge);
-                return Ok((request, self.request_stream));
-            }
+            Err(_) if self.nginx.is_some() => return Ok((unread_request(), self.request_stream)),
             Err(cancel_size) => {
                 // Send and await the error response
                 self.request_stream
@@ -335,6 +339,7 @@ where
         // Parse the request headers
         let ((method, uri, protocol, headers), malformed) = match Header::received_request(fields) {
             Ok(request) => request,
+            Err(_) if too_large => return Ok((unread_request(), self.request_stream)),
             Err(err) => {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
                 //# Malformed requests or responses that are
@@ -362,6 +367,9 @@ where
         }
         if malformed {
             req.extensions_mut().insert(crate::ext::Malformed);
+        }
+        if too_large {
+            req.extensions_mut().insert(crate::ext::HeadersTooLarge);
         }
         *req.version_mut() = http::Version::HTTP_3;
         #[cfg(feature = "tracing")]

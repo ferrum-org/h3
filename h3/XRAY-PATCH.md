@@ -112,7 +112,9 @@ and the client's unidirectional streams by nginx 1.30's rules
   skipped as they come, SETTINGS are read one by one;
 - a name or value over `max_field` is H3_EXCESSIVE_LOAD; names and values over
   `max_headers` together come to the caller as a request marked
-  `ext::HeadersTooLarge`, to answer with 400;
+  `ext::HeadersTooLarge`, to answer with 400 or, knowing its path, to serve;
+  a block over 1.5 times `max_headers` is not read to its end, and its request
+  is `ext::Malformed` too, without fields;
 - traffic more than 8 times the payload and 1 MiB closes the connection with
   H3_NO_ERROR, `HTTP/3 flood detected`.
 

@@ -8,7 +8,7 @@ use std::str::FromStr;
 pub struct Malformed;
 
 /// Marks a request whose fields are more than [`crate::server::Nginx`] takes,
-/// [`Malformed`] too and handed over without them.
+/// for the server to answer; [`Malformed`] too when they were not all read.
 #[derive(Copy, Debug, Clone)]
 pub struct HeadersTooLarge;
 
