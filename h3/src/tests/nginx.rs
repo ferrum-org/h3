@@ -123,11 +123,8 @@ async fn serve_up_to(max_headers: u64, mut server: h3_quinn::Endpoint) {
                 .extensions()
                 .get::<crate::ext::HeadersTooLarge>()
                 .is_some()
-                && request.uri().path() != "/large";
-            if request.uri().path() == "/held" {
-                return std::future::pending().await;
-            }
-            drop(request);
+                && !["/large", "/held"].contains(&request.uri().path());
+            let held = (request.uri().path() == "/held").then_some(request);
             let status = match large {
                 true => StatusCode::BAD_REQUEST,
                 false => StatusCode::NOT_FOUND,
@@ -135,10 +132,17 @@ async fn serve_up_to(max_headers: u64, mut server: h3_quinn::Endpoint) {
             let response = Response::builder().status(status).body(()).unwrap();
             stream.send_response(response).await.ok()?;
             stream.finish().await.ok()?;
-            Some(stream)
+            Some((stream, held))
         });
         unread.push(answer);
     }
+}
+
+fn status(answer: &[u8]) -> u16 {
+    let block = &answer[2..][..answer[1].into()];
+    let decoded = qpack::decode_stateless(&mut &block[..], 1 << 16).unwrap();
+    let status = std::str::from_utf8(&decoded.fields[0].value).unwrap();
+    status.parse().unwrap()
 }
 
 async fn asked(bytes: Vec<u8>, fin: bool) -> End {
@@ -154,12 +158,7 @@ async fn asked(bytes: Vec<u8>, fin: bool) -> End {
     writing.abort();
     let end = match answer {
         Err(_) => Open,
-        Ok(Ok(answer)) => {
-            let block = &answer[2..][..answer[1].into()];
-            let decoded = qpack::decode_stateless(&mut &block[..], 1 << 16).unwrap();
-            let status = std::str::from_utf8(&decoded.fields[0].value).unwrap();
-            Status(status.parse().unwrap())
-        }
+        Ok(Ok(answer)) => Status(status(&answer)),
         Ok(Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))) => {
             assert_eq!(settle(&conn).await, Open);
             Reset(code.into_inner())
@@ -441,10 +440,10 @@ async fn a_field_of_the_table_counts_by_its_whole_value() {
         write(&mut send, &held, true).await;
         answers.spawn(async move { recv.read_to_end(1 << 16).await.unwrap() });
     }
-    let answer = tokio::time::timeout(Duration::from_secs(5), answers.join_next()).await;
-    assert!(!answer.unwrap().unwrap().unwrap().is_empty());
-    assert_eq!(settle(&conn).await, Open);
-    assert!(answers.try_join_next().is_none(), "a neighbour is refused");
+    let answers = answers.join_all().await;
+    let mut statuses: Vec<_> = answers.iter().map(|answer| status(answer)).collect();
+    statuses.sort();
+    assert_eq!(statuses, [vec![400], vec![404; FIT]].concat());
     server.abort();
 }
 
