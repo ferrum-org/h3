@@ -11,6 +11,7 @@ mod h3_quinn;
 mod connection;
 mod nginx;
 mod request;
+mod sharing;
 
 use std::{
     convert::TryInto,

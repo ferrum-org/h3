@@ -45,6 +45,7 @@ pub struct Connection {
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+    shares_data: bool,
 }
 
 impl Connection {
@@ -60,7 +61,15 @@ impl Connection {
                 Some((conn.accept_uni().await, conn))
             })),
             opening_uni: None,
+            shares_data: false,
         }
+    }
+
+    /// XRAY-PATCH: the streams this connection opens for requests keep the data they are given
+    /// until it is acknowledged, instead of a copy of it
+    pub fn sharing_data(mut self) -> Self {
+        self.shares_data = true;
+        self
     }
 }
 
@@ -101,6 +110,7 @@ where
             conn: self.conn.clone(),
             opening_bi: None,
             opening_uni: None,
+            shares_data: self.shares_data,
         }
     }
 }
@@ -189,6 +199,7 @@ pub struct OpenStreams {
     conn: quinn::Connection,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+    shares_data: bool,
 }
 
 impl<B> quic::OpenStreams<B> for OpenStreams
@@ -215,7 +226,10 @@ where
                 connection_error: convert_connection_error(e),
             })?;
         Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
+            send: Self::SendStream {
+                shares_data: self.shares_data,
+                ..Self::SendStream::new(send)
+            },
             recv: RecvStream::new(recv),
         }))
     }
@@ -254,6 +268,7 @@ impl Clone for OpenStreams {
             conn: self.conn.clone(),
             opening_bi: None,
             opening_uni: None,
+            shares_data: self.shares_data,
         }
     }
 }
@@ -420,6 +435,8 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    shares_data: bool,
+    shared: Bytes,
 }
 
 impl<B> SendStream<B>
@@ -430,6 +447,8 @@ where
         Self {
             stream: stream,
             writing: None,
+            shares_data: false,
+            shared: Bytes::new(),
         }
     }
 }
@@ -441,6 +460,16 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if let Some(ref mut data) = self.writing {
+            while self.shares_data && (data.has_remaining() || !self.shared.is_empty()) {
+                if self.shared.is_empty() {
+                    self.shared = data.copy_to_bytes(data.chunk().len());
+                }
+                let written = self
+                    .stream
+                    .write_chunks(std::slice::from_mut(&mut self.shared));
+                ready!(std::pin::pin!(written).poll(cx))
+                    .map_err(|err| convert_write_error_to_stream_error(err))?;
+            }
             while data.has_remaining() {
                 let stream = Pin::new(&mut self.stream);
                 let written = ready!(stream.poll_write(cx, data.chunk()))
