@@ -103,14 +103,9 @@ where
         let mut frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
             .await
             .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
-            .ok_or_else(|| {
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-                //# Receipt of an invalid sequence of frames MUST be treated as a
-                //# connection error of type H3_FRAME_UNEXPECTED.
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_FRAME_UNEXPECTED,
-                    "Stream finished without receiving response headers".to_string(),
-                ))
+            .ok_or_else(|| StreamError::StreamError {
+                code: Code::H3_REQUEST_INCOMPLETE,
+                reason: "Stream finished without receiving response headers".to_string(),
             })?;
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
