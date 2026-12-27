@@ -148,3 +148,12 @@ H3_GENERAL_PROTOCOL_ERROR, stops it with H3_NO_ERROR, cancels it on the decoder
 stream, and goes on with the connection; so does this, also while the headers
 wait for the dynamic table. Test:
 `tests::nginx::a_request_past_its_time_is_refused_and_the_connection_goes_on`.
+
+## 8. A client says which requests a GOAWAY refused
+
+`src/client/connection.rs` (`Connection::first_refused`): the identifier of the
+server's last GOAWAY, which upstream reads and keeps to itself. nginx refuses
+the requests past `keepalive_requests` by that frame alone: it acknowledges
+their streams and neither answers nor resets them, so without the identifier
+they wait for ever. A caller sends them again on another connection. Test:
+`tests::connection::graceful_shutdown_grace_interval`.

@@ -753,14 +753,15 @@ async fn graceful_shutdown_grace_interval() {
             tokio::time::sleep(Duration::from_millis(15)).await;
             request(send_request).await
         };
-        let driver = future::poll_fn(|cx| driver.poll_close(cx));
+        let closed = future::poll_fn(|cx| driver.poll_close(cx));
 
-        let (too_late, driver) = tokio::join!(too_late, driver);
+        let (too_late, closed) = tokio::join!(too_late, closed);
+        assert_eq!(driver.first_refused(), Some(crate::proto::stream::StreamId(4)));
         assert_matches!(first, Ok(_));
         assert_matches!(in_flight, Ok(_));
         assert_matches!(too_late.unwrap_err(), StreamError::RemoteClosing);
         assert_matches!(
-            driver,
+            closed,
             ConnectionError::Local {
                 error: LocalError::Application {
                     code: Code::H3_NO_ERROR,

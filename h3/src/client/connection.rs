@@ -393,6 +393,11 @@ where
         self.inner.shutdown(&mut self.sent_closing, PushId(0)).await
     }
 
+    /// XRAY-PATCH §8: the first request the server's GOAWAY refuses
+    pub fn first_refused(&self) -> Option<StreamId> {
+        self.recv_closing
+    }
+
     /// Wait until the connection is closed
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn wait_idle(&mut self) -> ConnectionError {
