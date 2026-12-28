@@ -684,6 +684,48 @@ async fn goaway_from_server_not_request_id() {
 }
 
 #[tokio::test]
+async fn an_answer_that_ends_without_a_head_leaves_the_connection_to_other_requests() {
+    init_tracing();
+    let mut pair = Pair::default();
+    let server = pair.server_inner();
+
+    let client_fut = async {
+        let (_driver, mut send_request) = client::new(pair.client().await).await.unwrap();
+        let mut request = async || {
+            let request = Request::get("http://no.way").body(()).unwrap();
+            send_request.send_request(request).await.unwrap()
+        };
+        let mut kept = request().await;
+        let mut ended = request().await;
+        assert_matches!(
+            ended.recv_response().await.unwrap_err(),
+            StreamError::StreamError {
+                code: Code::H3_REQUEST_INCOMPLETE,
+                ..
+            }
+        );
+        assert_matches!(kept.recv_response().await, Ok(_));
+    };
+
+    let server_fut = async {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (mut kept, _kept_request) = conn.accept_bi().await.unwrap();
+        let (mut ended, mut ended_request) = conn.accept_bi().await.unwrap();
+        ended_request.stop(0x100u32.into()).unwrap();
+        ended.finish().unwrap();
+        ended.stopped().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut head = BytesMut::new();
+        let status_200 = Bytes::from_static(&[0, 0, 0xd9]);
+        Frame::<Bytes>::Headers(status_200).encode_with_payload(&mut head);
+        kept.write_all(&head).await.unwrap();
+        conn.closed().await;
+    };
+
+    tokio::select! { _ = server_fut => panic!("client resolved first"), _ = client_fut => () };
+}
+
+#[tokio::test]
 async fn graceful_shutdown_server_rejects() {
     init_tracing();
     let mut pair = Pair::default();
